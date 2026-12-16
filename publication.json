@@ -1,0 +1,61 @@
+{
+  "kind": "agent-install",
+  "repository": "greenpng/adsos41-agent-install",
+  "visibility": "public",
+  "status": "prepared-not-published",
+  "source_commit": "HEAD-v4.1",
+  "files": [
+    {
+      "path": ".github/workflows/checks.yml",
+      "type": "distribution",
+      "sha256": "2e87c6f66420de4390cf9e0a9b53a16b4f76c87422cfede9ad0a35b3898397c4"
+    },
+    {
+      "path": ".gitignore",
+      "type": "distribution",
+      "sha256": "eb29034540cf287679fbfba961b30c06ba90c189b8eb3f57d114db9d54a022de"
+    },
+    {
+      "path": "AGENTS.md",
+      "type": "distribution",
+      "sha256": "e2f7a9b16688e1b6aadece6ec114807e2e19f357a1161e9c06fc7c42f22bad39"
+    },
+    {
+      "path": "README.md",
+      "type": "distribution",
+      "sha256": "695311fc35c1add5606b43849964d8d587f2fa2d1b336ddc8fd376331fb1d882"
+    },
+    {
+      "path": "install/adsos4_agent_install.py",
+      "type": "source",
+      "source_path": "src/install/adsos4_agent_install.py",
+      "sha256": "921a34eab7196848c6dabb49f0897ce05233234f42a4e02a3886319434f4d9b8",
+      "git_blob": "f96b91d48f7305890aee100bbe5906888798c226",
+      "source_commit": "b39e7dc57a1840341a697a8be90261cf0db20cb3"
+    },
+    {
+      "path": "install/install_test.py",
+      "type": "source",
+      "source_path": "src/install/install_test.py",
+      "sha256": "fcd043ca7fbcbe1ce0f00ae0d2ee35d5099e0bc0748d086d33f9fcfb867b2bd2",
+      "git_blob": "0887d21f8d7f48c02ebaa04090672a2d034ec9b3",
+      "source_commit": "b39e7dc57a1840341a697a8be90261cf0db20cb3"
+    },
+    {
+      "path": "runner-acceptance.md",
+      "type": "distribution",
+      "sha256": "5a83362c5ce8406196483d50e371b2c1df9e72cfed36daf5aec73a6b0c079681"
+    },
+    {
+      "path": "tests/test_template.py",
+      "type": "distribution",
+      "sha256": "ea8196e83ae70238062ea81102f761de64863f71a567d0dfdc001b2ddbda3c58"
+    },
+    {
+      "path": "tools/check_public.py",
+      "type": "distribution",
+      "sha256": "6ef6fbb859afc80561708b237d5e25de0dbf1663e947a996d2dd4929574e52a8"
+    }
+  ],
+  "v4_source_commit": "b39e7dc57a1840341a697a8be90261cf0db20cb3"
+}
