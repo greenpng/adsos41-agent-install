@@ -539,6 +539,12 @@ class GuardsTest(unittest.TestCase):
             with self.subTest(bad):
                 with self.assertRaises(inst.Refused):
                     inst.check_display_name(bad)
+        with self.assertRaises(inst.Refused) as ctx:
+            inst.check_display_name("北京节点-01")
+        msg = str(ctx.exception)
+        self.assertIn("[A-Za-z0-9_-]{1,64}", msg)
+        self.assertIn("portal", msg.lower())
+        self.assertIn("chinese", msg.lower())
 
 
 class FakeRunner:
@@ -2123,6 +2129,282 @@ class SiteR2OffloadTest(unittest.TestCase):
             dl_tamper.fetch("candidate/bin/adsos4-agent", None, 1024, expected_size=14, expected_sha=want_sha)
         self.assertEqual(len(calls_tamper), 2)
         self.assertEqual(sleeps, [])
+
+    def test_site_r2_direct_policy_zero_debits_and_307_single_use_envelope_binary(self):
+        import http.server
+        import ssl
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="adsos4-site-r2-direct-") as work:
+            site_ca, site_srv_pem, site_srv_key = self._make_ca_and_server_cert(work, "site-dir")
+            r2_ca, r2_srv_pem, r2_srv_key = self._make_ca_and_server_cert(work, "r2-dir")
+
+            key, spki, keyid = openssl_keypair(work)
+            payload, digest = canonical_manifest_text()
+            policy_obj = operator_policy(expected_digest=digest, public_keys_spki_base64=[spki])
+            body_policy = json.dumps(policy_obj).encode()
+            body_envelope = envelope_text(payload, key, keyid).encode()
+            policy = inst._strict_json(body_policy, "policy", inst.MAX_POLICY_BYTES, inst.POLICY_KEYS)
+
+            r2_single_use = {
+                "/r2/single/envelope": body_envelope,
+                "/r2/single/binary": BINARY,
+            }
+            r2_consumed = set()
+            r2_hits = []
+            debits = {"count": 0}
+
+            class SingleUseR2Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0]
+                    r2_hits.append({
+                        "path": path,
+                        "ticket": self.headers.get("X-Adsos-Installer-Ticket"),
+                        "auth": self.headers.get("Authorization"),
+                    })
+                    if path in r2_consumed:
+                        self.send_response(410)
+                        self.end_headers()
+                        return
+                    body = r2_single_use.get(path)
+                    if body is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    r2_consumed.add(path)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            r2_server = http.server.HTTPServer(("127.0.0.1", 0), SingleUseR2Handler)
+            r2_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            r2_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            r2_ctx.load_cert_chain(r2_srv_pem, r2_srv_key)
+            r2_server.socket = r2_ctx.wrap_socket(r2_server.socket, server_side=True)
+            r2_thread = threading.Thread(target=r2_server.serve_forever, daemon=True)
+            r2_thread.start()
+            r2_base = "https://127.0.0.1:%d" % r2_server.server_address[1]
+
+            class DirectPolicySiteHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.headers.get("X-Adsos-Installer-Ticket") != "tkt-direct-policy":
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/policy":
+                        # Served directly from site-user with HTTP 200 and 0 R2 debits.
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body_policy)))
+                        self.end_headers()
+                        self.wfile.write(body_policy)
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/envelope":
+                        debits["count"] += 1
+                        self.send_response(307)
+                        self.send_header("Location", r2_base + "/r2/single/envelope?use=once")
+                        self.send_header("X-Adsos-Download-Authorization", "Scoped env-once")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/binary":
+                        debits["count"] += 1
+                        self.send_response(307)
+                        self.send_header("Location", r2_base + "/r2/single/binary?use=once")
+                        self.send_header("X-Adsos-Download-Authorization", "Scoped bin-once")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
+            site_server = http.server.HTTPServer(("127.0.0.1", 0), DirectPolicySiteHandler)
+            site_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            site_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            site_ctx.load_cert_chain(site_srv_pem, site_srv_key)
+            site_server.socket = site_ctx.wrap_socket(site_server.socket, server_side=True)
+            site_thread = threading.Thread(target=site_server.serve_forever, daemon=True)
+            site_thread.start()
+            site_url = "https://127.0.0.1:%d" % site_server.server_address[1]
+
+            try:
+                staged = inst.download_and_verify(
+                    policy, site_url, "site-r2", site_ca,
+                    os.path.join(work, "staging-root"), NOW, lambda _m: None,
+                    installer_ticket="tkt-direct-policy", r2_ca_file=r2_ca,
+                )
+                try:
+                    self.assertTrue(staged["result"]["integrity_verified"])
+                    self.assertEqual(staged["result"]["signers"], [keyid])
+                finally:
+                    shutil.rmtree(staged["staging"])
+                # Policy served directly (0 debits); only envelope + binary hit R2 (2 debits).
+                self.assertEqual(debits["count"], 2)
+                self.assertEqual([h["path"] for h in r2_hits], ["/r2/single/envelope", "/r2/single/binary"])
+                for h in r2_hits:
+                    self.assertIsNone(h["ticket"])
+            finally:
+                site_server.shutdown()
+                site_server.server_close()
+                site_thread.join(timeout=5)
+                r2_server.shutdown()
+                r2_server.server_close()
+                r2_thread.join(timeout=5)
+
+
+@unittest.skipUnless(openssl_available(), "system OpenSSL is required")
+class AccountPoolInstallTest(unittest.TestCase):
+    def test_account_pool_install_chain_writes_pool_metadata_and_starts_standby(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-pool-inst-") as work:
+            state_dir = os.path.join(work, "state")
+            os.mkdir(state_dir, 0o700)
+            pool_id = "aps_01POOLINSTALLTEST01"
+            account_id = "acc_01POOLACCOUNT01"
+            enroll_json = json.dumps({
+                "registration_state": "registered",
+                "fingerprint": "sha256:" + "a" * 64,
+                "registration_snapshot": {
+                    "node_id": pool_id,
+                    "cluster_id": "",
+                    "pool_mode": "account_pool",
+                    "account_id": account_id,
+                    "status": "unassigned",
+                    "display_name": "pool-srv-01",
+                },
+            })
+            bootstrap_json = json.dumps({
+                "registration_state": "registered",
+                "node_id": pool_id,
+                "certificate_saved": True,
+                "material_version": 0,
+                "material_unavailable": False,
+                "node_api_saved": True,
+                "action_keys_saved": True,
+                "pool_mode": "account_pool",
+                "account_id": account_id,
+            })
+            install_json = '{"service":"adsos4-agent.service","node_wire":true,"installed":true,"started":false}'
+            status_json = json.dumps({
+                "registration_state": "registered",
+                "fingerprint": "sha256:" + "a" * 64,
+                "registration_snapshot": {
+                    "node_id": pool_id,
+                    "cluster_id": "",
+                    "pool_mode": "account_pool",
+                    "account_id": account_id,
+                    "status": "unassigned",
+                },
+                "control_connection": "configured_unverified",
+            })
+            runner = FakeRunner([
+                (0, enroll_json),
+                (0, bootstrap_json),
+                (0, install_json),
+                (0, ""),
+                (0, "active"),
+                (0, status_json),
+            ])
+            opts = {
+                "state_dir": state_dir,
+                "binary_path": "/usr/local/bin/adsos4-agent",
+                "site": "https://website.example",
+                "ticket_file": "/private/ticket",
+                "site_ca_file": "/private/site-ca.pem",
+                "node_api_origin": "https://node.example:9443",
+                "node_api_ca_file": "/private/node-ca.pem",
+                "action_keys_file": "/private/action-keys.pem",
+                "panel_origin": "",
+                "panel_ca_file": "",
+                "name": "pool-srv-01",
+            }
+            args = type("Args", (), {"no_start": False})()
+            report = chain_report()
+            inst._install_chain(opts, args, runner, report)
+
+            self.assertTrue(report["ready"])
+            self.assertTrue(report["pool_standby"])
+            self.assertTrue(report["agent_started"])
+            self.assertEqual(report["pool_mode"], "account_pool")
+            self.assertEqual(report["account_id"], account_id)
+            self.assertEqual(report["node_id"], pool_id)
+            self.assertTrue(report["foundation_action_key_pinned"])
+            self.assertIn("--node-wire", runner.executed[2])
+            self.assertEqual(runner.executed[3], ["systemctl", "start", inst.SERVICE_NAME])
+
+            pool_meta_path = os.path.join(state_dir, "runtime", "pool-identity.json")
+            self.assertTrue(os.path.isfile(pool_meta_path))
+            self.assertEqual(stat.S_IMODE(os.stat(pool_meta_path).st_mode), 0o600)
+            with open(pool_meta_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["node_id"], pool_id)
+            self.assertEqual(saved["pool_mode"], "account_pool")
+            self.assertEqual(saved["account_id"], account_id)
+            self.assertEqual(saved["status"], "unassigned")
+            self.assertEqual(saved["display_name"], "pool-srv-01")
+
+    def test_verify_enrolled_node_identity_accepts_account_pool_state(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-pool-id-") as work:
+            state_dir = os.path.join(work, "state")
+            os.makedirs(os.path.join(state_dir, "runtime"), mode=0o700, exist_ok=True)
+            os.chmod(state_dir, 0o700)
+            os.chmod(os.path.join(state_dir, "runtime"), 0o700)
+            pool_id = "aps_01POOLUPGRADE00001"
+            account_id = "acc_01POOLUPGRADE00001"
+
+            key_path = os.path.join(state_dir, "identity.key")
+            subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                            "-out", key_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.chmod(key_path, 0o600)
+            shutil.copyfile(key_path, os.path.join(state_dir, "runtime", "identity.key"))
+            os.chmod(os.path.join(state_dir, "runtime", "identity.key"), 0o600)
+            spki_der = subprocess.run(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                                      check=True, stdout=subprocess.PIPE).stdout
+            fingerprint = "sha256:" + hashlib.sha256(spki_der).hexdigest()
+            cert_path = os.path.join(state_dir, "runtime", "node.crt")
+            csr_path = os.path.join(state_dir, "node.csr")
+            subprocess.run(["openssl", "req", "-new", "-key", key_path, "-subj", "/CN=" + pool_id, "-out", csr_path],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["openssl", "x509", "-req", "-in", csr_path, "-signkey", key_path,
+                            "-days", "30", "-out", cert_path],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.unlink(csr_path)
+            os.chmod(cert_path, 0o600)
+
+            reg_path = os.path.join(state_dir, "registration.json")
+            with open(reg_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "version": 1,
+                    "site": "https://website.example",
+                    "ticket_sha256": "0" * 64,
+                    "display_name": "pool-upg-01",
+                    "fingerprint": fingerprint,
+                    "state": "registered",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "completed_at": "2026-01-01T00:01:00Z",
+                    "registration_snapshot": {
+                        "node_id": pool_id,
+                        "cluster_id": "",
+                        "pool_mode": "account_pool",
+                        "account_id": account_id,
+                        "status": "unassigned",
+                        "removed": False,
+                    },
+                }, fh)
+            os.chmod(reg_path, 0o600)
+
+            now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+            info = inst.verify_enrolled_node_identity(state_dir, now_valid)
+            self.assertEqual(info["node_id"], pool_id)
+            self.assertEqual(info["cluster_id"], "")
+            self.assertEqual(info["pool_mode"], "account_pool")
+            self.assertEqual(info["account_id"], account_id)
 
 
 if __name__ == "__main__":

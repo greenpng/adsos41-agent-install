@@ -29,7 +29,7 @@
       "path": "install/adsos4_agent_install.py",
       "type": "source",
       "source_path": "src/install/adsos4_agent_install.py",
-      "sha256": "921a34eab7196848c6dabb49f0897ce05233234f42a4e02a3886319434f4d9b8",
+      "sha256": "a00af9603ade8a5f65872ea2cd0560361d93877c2f2d04733c70a304ee267e8a",
       "git_blob": "f96b91d48f7305890aee100bbe5906888798c226",
       "source_commit": "b39e7dc57a1840341a697a8be90261cf0db20cb3"
     },
@@ -37,7 +37,7 @@
       "path": "install/install_test.py",
       "type": "source",
       "source_path": "src/install/install_test.py",
-      "sha256": "fcd043ca7fbcbe1ce0f00ae0d2ee35d5099e0bc0748d086d33f9fcfb867b2bd2",
+      "sha256": "0b1766af6d4132b608b676dd382e43bff8c046a4a500ab7c78cb32b9adbd5462",
       "git_blob": "0887d21f8d7f48c02ebaa04090672a2d034ec9b3",
       "source_commit": "b39e7dc57a1840341a697a8be90261cf0db20cb3"
     },

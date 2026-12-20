@@ -953,18 +953,26 @@ class Downloader:
                 # Any redirect, auth challenge or error is fatal; never follow.
                 raise Refused("downloading %s returned HTTP %d; only 200 is accepted" % (target, response.status))
             declared = response.getheader("Content-Length")
-            if declared is None:
+            chunked_direct_policy = (
+                declared is None
+                and self.layout == "site-r2"
+                and not (active_connection is not connection)
+                and target.endswith("/policy")
+                and "chunked" in (response.getheader("Transfer-Encoding") or "").lower()
+            )
+            if declared is None and not chunked_direct_policy:
                 raise Refused("downloading %s: a declared Content-Length is required" % target)
-            try:
-                declared = int(declared)
-            except ValueError:
-                raise Refused("downloading %s: invalid Content-Length" % target)
-            if declared < 0 or declared > size_cap:
-                raise Refused("downloading %s: Content-Length %d exceeds the %d byte bound"
-                              % (target, declared, size_cap))
-            if expected_size is not None and declared != expected_size:
-                raise Refused("downloading %s: Content-Length %d does not match the signed manifest size %d"
-                              % (target, declared, expected_size))
+            if declared is not None:
+                try:
+                    declared = int(declared)
+                except ValueError:
+                    raise Refused("downloading %s: invalid Content-Length" % target)
+                if declared < 0 or declared > size_cap:
+                    raise Refused("downloading %s: Content-Length %d exceeds the %d byte bound"
+                                  % (target, declared, size_cap))
+                if expected_size is not None and declared != expected_size:
+                    raise Refused("downloading %s: Content-Length %d does not match the signed manifest size %d"
+                                  % (target, declared, expected_size))
             digest = hashlib.sha256()
             total = 0
             handle = None
@@ -977,13 +985,19 @@ class Downloader:
                     if not block:
                         break
                     total += len(block)
-                    if total > declared:
+                    if declared is not None and total > declared:
                         raise _Transient("more bytes than the declared Content-Length arrived")
+                    if total > size_cap:
+                        raise Refused("downloading %s: response body exceeds the %d byte bound"
+                                      % (target, size_cap))
                     digest.update(block)
                     if handle is not None:
                         handle.write(block)
-                if total != declared:
+                if declared is not None and total != declared:
                     raise _Transient("connection closed after %d of %d bytes" % (total, declared))
+                if expected_size is not None and total != expected_size:
+                    raise Refused("downloading %s: received %d bytes, want %d"
+                                  % (target, total, expected_size))
             finally:
                 if handle is not None:
                     handle.close()
@@ -1196,9 +1210,12 @@ def check_ca_file(path, what):
 
 
 def check_display_name(name):
-    if not name or len(name) > 64 or any(not (ch.isalnum() and ch.isascii()) and ch not in "_-"
-                                         for ch in name):
-        raise Refused("the display name must be 1..64 letters, digits, _ or -")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise Refused(
+            "invalid --name %r: --name must match ^[A-Za-z0-9_-]{1,64}$ (ASCII letters, digits, _ or - only); "
+            "Chinese/Unicode aliases belong in the website portal server metadata rather than --name"
+            % (name,)
+        )
     return name
 
 
@@ -1299,11 +1316,18 @@ def verify_enrolled_node_identity(state_dir, now_nanos, expected_site="", expect
     snapshot = record.get("registration_snapshot")
     if not isinstance(snapshot, dict) or snapshot.get("removed") is True:
         raise Refused("registration.json has no active node snapshot; --ticket-file is required")
+    pool_mode = snapshot.get("pool_mode", "")
     node_id = snapshot.get("node_id", "")
     cluster_id = snapshot.get("cluster_id", "")
-    if not isinstance(node_id, str) or not re.fullmatch(r"nd_[A-Za-z0-9_-]{1,96}", node_id) or \
-            not isinstance(cluster_id, str) or not cluster_id:
-        raise Refused("registration.json carries an invalid node_id or cluster_id")
+    account_id = snapshot.get("account_id", "")
+    if pool_mode == "account_pool":
+        if not isinstance(node_id, str) or not re.fullmatch(r"aps_[A-Za-z0-9_-]{1,96}", node_id) or \
+                not isinstance(account_id, str) or not account_id:
+            raise Refused("registration.json carries an invalid account_pool node_id or account_id")
+    else:
+        if not isinstance(node_id, str) or not re.fullmatch(r"nd_[A-Za-z0-9_-]{1,96}", node_id) or \
+                not isinstance(cluster_id, str) or not cluster_id:
+            raise Refused("registration.json carries an invalid node_id or cluster_id")
     saved_site = _plain_string(record.get("site", ""), "registration site").rstrip("/")
     saved_name = _plain_string(record.get("display_name", ""), "registration display_name")
     check_origin(saved_site, "registered website origin")
@@ -1382,6 +1406,8 @@ def verify_enrolled_node_identity(state_dir, now_nanos, expected_site="", expect
     return {
         "node_id": node_id,
         "cluster_id": cluster_id,
+        "pool_mode": pool_mode,
+        "account_id": account_id,
         "site": saved_site,
         "name": saved_name,
         "fingerprint": fingerprint,
@@ -1838,6 +1864,58 @@ def _upgrade_chain(opts, args, runner, report, before, enrolled, now_nanos):
                            "verified target agent_version, preserved seat/fingerprint, valid mTLS cert, and systemd active")
 
 
+def _is_account_pool_snapshot(snapshot):
+    if not isinstance(snapshot, dict):
+        return False
+    if snapshot.get("pool_mode") == "account_pool":
+        return True
+    node_id = snapshot.get("node_id", "")
+    return isinstance(node_id, str) and node_id.startswith("aps_")
+
+
+def _persist_pool_identity_metadata(state_dir, meta):
+    """Write 0600 pool identity metadata under <state_dir>/runtime/pool-identity.json.
+
+    Keeping this file under runtime/ preserves agentstate.Open's strict top-level
+    allowlist while persisting explicit account_pool standby metadata.
+    """
+    if not os.path.isdir(state_dir) or os.path.islink(state_dir):
+        return {"written": False, "reason": "state_dir_absent"}
+    runtime_dir = os.path.join(state_dir, "runtime")
+    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+    target = os.path.join(runtime_dir, "pool-identity.json")
+    payload = {
+        "format": "adsos4.pool-identity.v1",
+        "node_id": meta["node_id"],
+        "pool_mode": "account_pool",
+        "account_id": meta.get("account_id", ""),
+        "status": meta.get("status", "unassigned"),
+        "display_name": meta.get("display_name", ""),
+        "site": meta.get("site", ""),
+    }
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=".pool-identity.tmp-", dir=runtime_dir)
+    placed = False
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fchmod(dst.fileno(), 0o600)
+            os.fsync(dst.fileno())
+        os.rename(temporary, target)
+        placed = True
+        dir_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if not placed and os.path.exists(temporary):
+            os.unlink(temporary)
+    return {"written": True, "path": target}
+
+
 def _install_chain(opts, args, runner, report):
     """enroll -> bootstrap -> install-service -> start -> status, in order, idempotent.
 
@@ -1861,8 +1939,23 @@ def _install_chain(opts, args, runner, report):
     if enroll_result.get("registration_state") != "registered":
         raise Refused("the node is not registered after enroll (state %r); do not proceed on an idle or "
                       "pending registration" % enroll_result.get("registration_state"))
-    report["steps"]["enroll"] = {"registration_state": enroll_result["registration_state"],
-                                 "fingerprint": enroll_result.get("fingerprint", "")}
+    enroll_snap = enroll_result.get("registration_snapshot") or {}
+    enroll_step = {
+        "registration_state": enroll_result["registration_state"],
+        "fingerprint": enroll_result.get("fingerprint", ""),
+    }
+    if _is_account_pool_snapshot(enroll_snap):
+        pool_node_id = enroll_snap.get("node_id", "")
+        if not isinstance(pool_node_id, str) or not re.fullmatch(r"aps_[A-Za-z0-9_-]{1,96}", pool_node_id):
+            raise Refused("enroll returned account_pool mode with invalid node_id %r" % (pool_node_id,))
+        enroll_step.update({
+            "pool_mode": "account_pool",
+            "node_id": pool_node_id,
+            "account_id": enroll_snap.get("account_id", ""),
+            "status": enroll_snap.get("status", "unassigned"),
+        })
+        report["pool_mode"] = "account_pool"
+    report["steps"]["enroll"] = enroll_step
     # A running daemon holds the runtime state lock for its whole life, so
     # bootstrap of an upgraded node can only run after that daemon has stopped.
     current = runner.service_identity(opts, allow_absent=True)
@@ -1897,23 +1990,52 @@ def _bootstrap_and_activate(opts, args, runner, report, step, enroll_result):
         raise Refused("bootstrap did not return a JSON result")
     observe_only = opts.get("observe_only", False)
     foundation_pin = bool(opts["action_keys_file"] and opts["node_api_origin"])
-    if observe_only and (bootstrap_result.get("observe_only") is not True or
+    enroll_snap = enroll_result.get("registration_snapshot") or {}
+    is_account_pool = _is_account_pool_snapshot(enroll_snap) or (
+        bootstrap_result.get("pool_mode") == "account_pool"
+    )
+    if observe_only and not is_account_pool and (bootstrap_result.get("observe_only") is not True or
                          bootstrap_result.get("node_api_saved") is not True or
                          bootstrap_result.get("material_version") != 0 or
                          bootstrap_result.get("material_unavailable") is not False or
                          not (bootstrap_result.get("certificate_saved") is True or
                               bootstrap_result.get("certificate_reused") is True)):
         raise Refused("Agent did not confirm observation-only credentials; service was not installed")
-    report["steps"]["bootstrap"] = {"certificate_saved": bootstrap_result.get("certificate_saved", False),
-                                    "material_version": bootstrap_result.get("material_version", 0),
-                                    "material_unavailable": bootstrap_result.get("material_unavailable", False),
-                                    "node_api_saved": bootstrap_result.get("node_api_saved", False),
-                                    "action_keys_saved": bootstrap_result.get("action_keys_saved", False),
-                                    "note": bootstrap_result.get("note", "")}
+    bootstrap_step = {"certificate_saved": bootstrap_result.get("certificate_saved", False),
+                      "material_version": bootstrap_result.get("material_version", 0),
+                      "material_unavailable": bootstrap_result.get("material_unavailable", False),
+                      "node_api_saved": bootstrap_result.get("node_api_saved", False),
+                      "action_keys_saved": bootstrap_result.get("action_keys_saved", False),
+                      "note": bootstrap_result.get("note", "")}
+    if is_account_pool:
+        bootstrap_step["pool_mode"] = "account_pool"
+        if bootstrap_result.get("account_id") or enroll_snap.get("account_id"):
+            bootstrap_step["account_id"] = bootstrap_result.get("account_id") or enroll_snap.get("account_id", "")
+    report["steps"]["bootstrap"] = bootstrap_step
     if observe_only:
         report["observe_only"] = True
         report["service_execution_enabled"] = False
-    if foundation_pin:
+    if is_account_pool:
+        if not (bootstrap_result.get("certificate_saved") is True or
+                bootstrap_result.get("certificate_reused") is True):
+            raise Refused("Agent did not confirm account_pool node certificate; service was not installed")
+        if opts["node_api_origin"] and bootstrap_result.get("node_api_saved") is not True:
+            raise Refused("Agent did not confirm account_pool node API configuration; service was not installed")
+        if foundation_pin:
+            if bootstrap_result.get("action_keys_saved") is not True:
+                raise Refused("Agent did not confirm account_pool action-key pin; service was not installed")
+            report["foundation_action_key_pinned"] = True
+        pool_meta = {
+            "node_id": enroll_snap.get("node_id") or bootstrap_result.get("node_id", ""),
+            "account_id": enroll_snap.get("account_id") or bootstrap_result.get("account_id", ""),
+            "status": enroll_snap.get("status") or "unassigned",
+            "display_name": enroll_snap.get("display_name") or opts.get("name", ""),
+            "site": opts.get("site", ""),
+        }
+        report["steps"]["pool_identity"] = _persist_pool_identity_metadata(opts["state_dir"], pool_meta)
+        report["pool_mode"] = "account_pool"
+        report["account_id"] = pool_meta["account_id"]
+    elif foundation_pin:
         if (bootstrap_result.get("material_unavailable") is not True or
                 bootstrap_result.get("material_version") != 0 or
                 bootstrap_result.get("node_api_saved") is not True or
@@ -1964,7 +2086,14 @@ def _bootstrap_and_activate(opts, args, runner, report, step, enroll_result):
         report["node_id"] = (status.get("registration_snapshot") or {}).get("node_id", "")
     except ValueError:
         report["registration_state"] = "unknown"
-    if observe_only:
+    if is_account_pool:
+        report["pool_mode"] = "account_pool"
+        report["pool_standby"] = True
+        report["agent_started"] = True
+        report["ready"] = True
+        report["notes"].append("server enrolled in account_pool standby mode; agent is active and polling "
+                               "for cluster assignment without requiring immediate K3s bootstrap")
+    elif observe_only:
         report["agent_started"] = True
         report["notes"].append("observation-only Agent active; service execution is disabled")
     else:
@@ -2151,7 +2280,7 @@ def build_parser():
     install.add_argument("--r2-ca-file", default="", help="explicit CA PEM for redirected R2 target (optional; defaults to --dist-ca-file or system roots)")
     install.add_argument("--site", default="", help="website HTTPS origin (required for initial enrollment)")
     install.add_argument("--ticket-file", default="", help="private 0600 enrollment ticket file (required unless node is already enrolled)")
-    install.add_argument("--name", default="", help="node display name (1..64 chars; required for initial enrollment)")
+    install.add_argument("--name", default="", help="ASCII node display name matching ^[A-Za-z0-9_-]{1,64}$ (use portal server metadata for Chinese/Unicode aliases)")
     install.add_argument("--upgrade", action="store_true", help="in-place binary upgrade using existing enrolled node identity without --ticket-file")
     install.add_argument("--ca-file", default="", help="explicit website server CA PEM (optional)")
     install.add_argument("--node-api-origin", default="", help="node mTLS API https origin (optional, explicit only)")
