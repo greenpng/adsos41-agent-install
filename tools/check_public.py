@@ -121,6 +121,28 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
         errors.append("public destination mismatch")
 
     private_repo = _discover_private_repo(root, kind, private_repo_override)
+    private_head: str | None = None
+    if private_repo is not None:
+        ok_head, head_out = _git_rev_parse_verify(private_repo, "HEAD")
+        if not ok_head or not HEX40_RE.match(head_out):
+            errors.append(f"failed to resolve current HEAD in {private_repo.name}: {head_out}")
+        else:
+            private_head = head_out
+
+    top_source_commit = publication.get("source_commit")
+    if top_source_commit is not None:
+        if not isinstance(top_source_commit, str) or not HEX40_RE.match(top_source_commit):
+            errors.append(f"invalid source_commit (must be 40-char lowercase hex): {top_source_commit!r}")
+        elif private_repo is not None:
+            ok, detail = _git_rev_parse_verify(private_repo, f"{top_source_commit}^{{commit}}")
+            if not ok:
+                errors.append(f"source_commit does not resolve in {private_repo.name}: {top_source_commit} ({detail})")
+            elif private_head is not None and top_source_commit != private_head:
+                errors.append(
+                    f"stale publication.json source_commit against {private_repo.name} HEAD "
+                    f"(manifest={top_source_commit} head={private_head}; run tools/sync_public.py)"
+                )
+
     v4_source_commit = publication.get("v4_source_commit")
     if v4_source_commit is not None:
         if not isinstance(v4_source_commit, str) or not HEX40_RE.match(v4_source_commit):
@@ -129,6 +151,11 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
             ok, detail = _git_rev_parse_verify(private_repo, f"{v4_source_commit}^{{commit}}")
             if not ok:
                 errors.append(f"v4_source_commit does not resolve in {private_repo.name}: {v4_source_commit} ({detail})")
+            elif private_head is not None and v4_source_commit != private_head:
+                errors.append(
+                    f"stale publication.json v4_source_commit against {private_repo.name} HEAD "
+                    f"(manifest={v4_source_commit} head={private_head}; run tools/sync_public.py)"
+                )
 
     allowed: set[str] = set()
     distribution = {
@@ -213,13 +240,18 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
     # Verify every source file against private sibling repository when present on disk.
     private_verified = 0
     if private_repo is not None and source_items_for_private:
-        # 1. Verify each distinct source_commit resolves as a commit object.
-        for _, _, src_commit, _, _ in source_items_for_private:
+        # 1. Verify each distinct source_commit resolves as a commit object AND equals private repo's current HEAD.
+        for rel, _, src_commit, _, _ in source_items_for_private:
             if src_commit not in seen_commits:
                 ok, detail = _git_rev_parse_verify(private_repo, f"{src_commit}^{{commit}}")
                 seen_commits[src_commit] = ok
                 if not ok:
                     errors.append(f"source_commit not found in {private_repo.name}: {src_commit} ({detail})")
+            if private_head is not None and src_commit != private_head:
+                errors.append(
+                    f"stale source_commit for {rel} against {private_repo.name} HEAD "
+                    f"(file_source_commit={src_commit} head={private_head}; run tools/sync_public.py)"
+                )
 
         # 2. Verify <source_commit>:<source_path> via `git rev-parse --verify` AND verify exact bytes via `git cat-file --batch`.
         valid_specs: list[tuple[str, str, str, str, str, str]] = []
