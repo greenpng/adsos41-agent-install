@@ -3,8 +3,8 @@
   "repository": "greenpng/adsos41-agent-install",
   "visibility": "public",
   "status": "prepared-not-published",
-  "source_commit": "3662d6e854c1c2fd59a5c92a1c00019312ec17ca",
-  "v4_source_commit": "3662d6e854c1c2fd59a5c92a1c00019312ec17ca",
+  "source_commit": "5f74694722246c757978ac89e428e71733bd1d42",
+  "v4_source_commit": "5f74694722246c757978ac89e428e71733bd1d42",
   "files": [
     {
       "path": ".github/workflows/checks.yml",
@@ -32,7 +32,7 @@
       "source_path": "src/install/adsos4_agent_install.py",
       "sha256": "46bffc0ad3672a89410d83289328ee1b36dc18862f468d9bd600bf3474207499",
       "git_blob": "47d41ceb43bd465cadc407bea0f47dc1eedab854",
-      "source_commit": "3662d6e854c1c2fd59a5c92a1c00019312ec17ca"
+      "source_commit": "5f74694722246c757978ac89e428e71733bd1d42"
     },
     {
       "path": "install/install_test.py",
@@ -40,7 +40,7 @@
       "source_path": "src/install/install_test.py",
       "sha256": "80f2d8116ba7a097efbae4b28052585303c7606e9ff593eb74d9a3aa4b6edbe0",
       "git_blob": "e6135c517fc474f1d9a2508b792b34732aa6069d",
-      "source_commit": "3662d6e854c1c2fd59a5c92a1c00019312ec17ca"
+      "source_commit": "5f74694722246c757978ac89e428e71733bd1d42"
     },
     {
       "path": "runner-acceptance.md",
