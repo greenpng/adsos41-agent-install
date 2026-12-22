@@ -93,6 +93,10 @@ DEFAULT_DOWNLOAD_ROOT = "/var/lib/adsos4/install-staging"
 SERVICE_NAME = "adsos4-agent.service"
 DEFAULT_UNIT_PATH = "/etc/systemd/system/" + SERVICE_NAME
 DEFAULT_RETAIN_ROOT = "/var/lib/adsos4/retained"
+DEFAULT_ROLLBACK_ROOT = "/var/lib/adsos4/agent-rollback"
+DISTRIBUTION_CONFIG_FORMAT = "adsos4.distribution.v1"
+NODE_MTLS_MANIFEST_PATH = "/api/v1/node/agent-upgrade/manifest"
+NODE_MTLS_ARTIFACT_PREFIX = "/api/v1/node/agent-upgrade/artifact/"
 
 ENV_INSTALLER_TICKET = "ADSOS_INSTALLER_TICKET"
 ENV_ALLOW_PRIVATE_REDIRECTS = "ADSOS_AGENT_ALLOW_PRIVATE_REDIRECT_TARGETS"
@@ -771,11 +775,34 @@ def _validate_redirect_url(raw_location, allow_private=False, allow_loopback=Fal
     return {"host": host, "port": port, "target": target}
 
 
+def _validate_distribution_base_url(base_url):
+    if not isinstance(base_url, str) or not base_url:
+        raise Refused("the distribution URL must be a non-empty string")
+    parts = urlsplit(base_url)
+    if parts.scheme != "https":
+        raise Refused("the distribution URL must be https")
+    if parts.hostname is None or parts.username is not None or parts.password is not None:
+        raise Refused("the distribution URL must carry a plain https host, no credentials")
+    if parts.query or parts.fragment:
+        raise Refused("the distribution URL must not carry a query or fragment")
+    path = parts.path or "/"
+    if not path.startswith("/") or "\\" in path:
+        raise Refused("the distribution URL path must be a plain absolute path")
+    segments = [s for s in path.split("/") if s]
+    if any(s in (".", "..") for s in segments):
+        raise Refused("the distribution URL path must not contain . or .. elements")
+    if not path.endswith("/"):
+        path += "/"
+    host = parts.hostname.lower()
+    return {"host": host, "port": parts.port, "path": path, "origin": "https://" + host +
+            (":" + str(parts.port) if parts.port is not None else "")}
+
+
 class Downloader:
     def __init__(self, base_url, layout, ca_file=None, timeout=60, attempts=3, sleeper=time.sleep,
                  connection_factory=None, installer_ticket="", r2_ca_file=None,
-                 allow_private_redirects=None):
-        if layout not in ("object", "github", "site-r2"):
+                 allow_private_redirects=None, client_cert_file="", client_key_file=""):
+        if layout not in ("object", "github", "site-r2", "node-mtls"):
             raise Refused("unsupported distribution layout: %r" % layout)
         self.layout = layout
         self.timeout = timeout
@@ -783,7 +810,12 @@ class Downloader:
         self.sleeper = sleeper
         self.connection_factory = connection_factory
         self.base = self._base(base_url)
-        self.context = self._tls(ca_file)
+        if layout == "node-mtls" and (not client_cert_file or not client_key_file):
+            raise Refused("node-mtls layout requires installed node client certificate and private key")
+        self.client_cert_file = client_cert_file or ""
+        self.client_key_file = client_key_file or ""
+        self.context = self._tls(ca_file, client_cert_file=self.client_cert_file,
+                                 client_key_file=self.client_key_file)
         self.installer_ticket = ""
         if layout == "site-r2":
             ticket = resolve_installer_ticket(installer_ticket)
@@ -794,7 +826,8 @@ class Downloader:
         if self.r2_ca_file:
             self.r2_context = self._tls(self.r2_ca_file)
         elif ca_file:
-            self.r2_context = self.context
+            # Never forward node mTLS client certificate to redirected R2 storage targets.
+            self.r2_context = self._tls(ca_file)
         else:
             extra_ca = os.environ.get(ENV_EXTRA_CA_FILE, "").strip()
             self.r2_context = self._tls(extra_ca or None, combine_system_roots=bool(extra_ca))
@@ -810,29 +843,10 @@ class Downloader:
 
     @staticmethod
     def _base(base_url):
-        if not isinstance(base_url, str) or not base_url:
-            raise Refused("the distribution URL must be a non-empty string")
-        parts = urlsplit(base_url)
-        if parts.scheme != "https":
-            raise Refused("the distribution URL must be https")
-        if parts.hostname is None or parts.username is not None or parts.password is not None:
-            raise Refused("the distribution URL must carry a plain https host, no credentials")
-        if parts.query or parts.fragment:
-            raise Refused("the distribution URL must not carry a query or fragment")
-        path = parts.path or "/"
-        if not path.startswith("/") or "\\" in path:
-            raise Refused("the distribution URL path must be a plain absolute path")
-        segments = [s for s in path.split("/") if s]
-        if any(s in (".", "..") for s in segments):
-            raise Refused("the distribution URL path must not contain . or .. elements")
-        if not path.endswith("/"):
-            path += "/"
-        host = parts.hostname.lower()
-        return {"host": host, "port": parts.port, "path": path, "origin": "https://" + host +
-                (":" + str(parts.port) if parts.port is not None else "")}
+        return _validate_distribution_base_url(base_url)
 
     @staticmethod
-    def _tls(ca_file, combine_system_roots=False):
+    def _tls(ca_file, combine_system_roots=False, client_cert_file="", client_key_file=""):
         if ca_file:
             if not os.path.isabs(ca_file) or os.path.islink(ca_file):
                 raise Refused("the distribution CA file must be an absolute plain path")
@@ -843,6 +857,14 @@ class Downloader:
                 context = ssl.create_default_context(cafile=ca_file)
         else:
             context = ssl.create_default_context()
+        if bool(client_cert_file) != bool(client_key_file):
+            raise Refused("mTLS client certificate and private key must be provided together")
+        if client_cert_file and client_key_file:
+            for path_val, label in ((client_cert_file, "node client certificate"),
+                                    (client_key_file, "node client private key")):
+                if not os.path.isabs(path_val) or os.path.islink(path_val) or not os.path.isfile(path_val):
+                    raise Refused("the %s must be an absolute plain regular file" % label)
+            context.load_cert_chain(certfile=client_cert_file, keyfile=client_key_file)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         return context
 
@@ -885,6 +907,13 @@ class Downloader:
         and nothing outside dest_path is touched.
         """
         target = self.relative_url(name)
+        return self.fetch_path(target, dest_path, size_cap, expected_size=expected_size, expected_sha=expected_sha)
+
+    def fetch_path(self, target, dest_path, size_cap, expected_size=None, expected_sha=None):
+        """Download an explicit validated origin path to dest_path (written 0600)."""
+        if not isinstance(target, str) or not target.startswith("/") or "\\" in target or \
+                ".." in target.split("?", 1)[0].split("/"):
+            raise Refused("refusing an unsafe download path: %r" % (target,))
         last_error = None
         for attempt in range(self.attempts):
             if attempt:
@@ -912,7 +941,7 @@ class Downloader:
             if response.status == 402:
                 response.read(4096)
                 raise Refused("downloading %s refused (HTTP 402 download_quota_exceeded): cluster download quota exceeded" % target)
-            if self.layout == "site-r2" and response.status in (302, 307):
+            if self.layout in ("site-r2", "node-mtls") and response.status in (302, 307):
                 location = response.getheader("Location") or ""
                 download_auth = _validate_header_value(DOWNLOAD_AUTH_HEADER, response.getheader(DOWNLOAD_AUTH_HEADER))
                 raw_cluster = response.getheader(DOWNLOAD_CLUSTER_ID_HEADER) or response.getheader(CLUSTER_ID_HEADER)
@@ -955,9 +984,9 @@ class Downloader:
             declared = response.getheader("Content-Length")
             chunked_direct_policy = (
                 declared is None
-                and self.layout == "site-r2"
+                and self.layout in ("site-r2", "node-mtls")
                 and not (active_connection is not connection)
-                and target.endswith("/policy")
+                and (target.endswith("/policy") or target.startswith(NODE_MTLS_MANIFEST_PATH))
                 and "chunked" in (response.getheader("Transfer-Encoding") or "").lower()
             )
             if declared is None and not chunked_direct_policy:
@@ -1403,6 +1432,24 @@ def verify_enrolled_node_identity(state_dir, now_nanos, expected_site="", expect
         node_wire = bool(enr.get("node_wire", False))
         observe_only = bool(enr.get("observe_only", False))
 
+    node_api_origin = ""
+    node_api_ca_file = ""
+    node_api_path = os.path.join(runtime_dir, "node-api.json")
+    node_api_ca_path = os.path.join(runtime_dir, "node-api-ca.pem")
+    if os.path.lexists(node_api_path):
+        try:
+            napi_raw = _private_regular_file(node_api_path, 16384, "runtime/node-api.json")
+            napi = _strict_json(napi_raw, "runtime/node-api.json", 16384)
+            cand_origin = napi.get("origin", "")
+            if isinstance(cand_origin, str) and cand_origin.strip():
+                node_api_origin = check_origin(cand_origin.strip(), "saved node API origin").rstrip("/")
+                if os.path.lexists(node_api_ca_path) and not os.path.islink(node_api_ca_path):
+                    node_api_ca_file = node_api_ca_path
+        except Refused:
+            pass
+
+    persisted_dist = _load_persisted_distribution_config(state_dir)
+
     return {
         "node_id": node_id,
         "cluster_id": cluster_id,
@@ -1413,7 +1460,232 @@ def verify_enrolled_node_identity(state_dir, now_nanos, expected_site="", expect
         "fingerprint": fingerprint,
         "node_wire": node_wire,
         "observe_only": observe_only,
+        "cert_path": cert_path,
+        "key_path": key_path,
+        "node_api_origin": node_api_origin,
+        "node_api_ca_file": node_api_ca_file,
+        "persisted_distribution_url": persisted_dist.get("distribution_url", ""),
+        "persisted_layout": persisted_dist.get("layout", ""),
     }
+
+
+def _persist_distribution_config(state_dir, distribution_url, layout):
+    """Persist verified distribution URL/layout under <state_dir>/runtime/distribution.json (0600)."""
+    if not distribution_url or not os.path.isdir(state_dir) or os.path.islink(state_dir):
+        return {"written": False}
+    _validate_distribution_base_url(distribution_url)
+    if layout not in ("object", "github", "site-r2", "node-mtls"):
+        raise Refused("unsupported distribution layout: %r" % layout)
+    runtime_dir = os.path.join(state_dir, "runtime")
+    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+    target = os.path.join(runtime_dir, "distribution.json")
+    payload = {
+        "format": DISTRIBUTION_CONFIG_FORMAT,
+        "distribution_url": distribution_url,
+        "layout": layout,
+    }
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=".distribution.tmp-", dir=runtime_dir)
+    placed = False
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fchmod(dst.fileno(), 0o600)
+            os.fsync(dst.fileno())
+        os.rename(temporary, target)
+        placed = True
+        dir_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if not placed and os.path.exists(temporary):
+            os.unlink(temporary)
+    return {"written": True, "path": target}
+
+
+def _load_persisted_distribution_config(state_dir):
+    dist_path = os.path.join(state_dir, "runtime", "distribution.json")
+    if not os.path.lexists(dist_path):
+        return {}
+    raw = _private_regular_file(dist_path, 8192, "runtime/distribution.json")
+    doc = _strict_json(raw, "runtime/distribution.json", 8192, {"format", "distribution_url", "layout"})
+    if doc.get("format") != DISTRIBUTION_CONFIG_FORMAT:
+        raise Refused("runtime/distribution.json format mismatch")
+    dist_url = _plain_string(doc.get("distribution_url", ""), "persisted distribution_url")
+    _validate_distribution_base_url(dist_url)
+    layout = _plain_string(doc.get("layout", ""), "persisted layout")
+    if layout not in ("object", "github", "site-r2", "node-mtls"):
+        raise Refused("runtime/distribution.json carries unsupported layout %r" % layout)
+    return {"distribution_url": dist_url, "layout": layout}
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(64 << 10)
+            if not block:
+                break
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
+
+
+def _atomic_copy_verified(src, dst, mode, expected_sha=None):
+    directory = os.path.dirname(dst)
+    os.makedirs(directory, 0o755, exist_ok=True)
+    digest = hashlib.sha256()
+    fd, temporary = tempfile.mkstemp(prefix=".adsos4-rollback.tmp-", dir=directory)
+    placed = False
+    try:
+        with open(src, "rb") as source, os.fdopen(fd, "wb") as out:
+            while True:
+                block = source.read(64 << 10)
+                if not block:
+                    break
+                digest.update(block)
+                out.write(block)
+            out.flush()
+            os.fsync(out.fileno())
+            if os.geteuid() == 0:
+                os.fchown(out.fileno(), 0, 0)
+            os.fchmod(out.fileno(), mode)
+        actual = "sha256:" + digest.hexdigest()
+        if expected_sha is not None and actual != expected_sha:
+            raise Refused("rollback artifact %s digest mismatch (%s != %s)" % (src, actual, expected_sha))
+        os.rename(temporary, dst)
+        placed = True
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return actual
+    finally:
+        if not placed and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def snapshot_existing_agent(binary_path, unit_path, release_trust_file, rollback_root, ts=None):
+    """Snapshot previous agent binary, systemd unit, and release-trust before upgrade (AGT-03)."""
+    check_target_path(rollback_root, "rollback root directory")
+    os.makedirs(rollback_root, mode=0o700, exist_ok=True)
+    os.chmod(rollback_root, 0o700)
+    stamp = int(ts) if ts is not None else int(time.time())
+    snap_dir = os.path.join(rollback_root, "%d-%s" % (stamp, os.urandom(4).hex()))
+    os.mkdir(snap_dir, 0o700)
+
+    meta = {
+        "format": "adsos4.agent-rollback-snapshot.v1",
+        "timestamp": stamp,
+        "snapshot_dir": snap_dir,
+        "binary_path": binary_path,
+        "unit_path": unit_path,
+        "release_trust_file": release_trust_file,
+        "binary_existed": False,
+        "binary_sha256": "",
+        "binary_snapshot": "",
+        "unit_existed": False,
+        "unit_sha256": "",
+        "unit_snapshot": "",
+        "release_trust_existed": False,
+        "release_trust_sha256": "",
+        "release_trust_snapshot": "",
+    }
+    if os.path.isfile(binary_path) and not os.path.islink(binary_path):
+        dst = os.path.join(snap_dir, AGENT_BINARY_NAME)
+        meta["binary_sha256"] = _atomic_copy_verified(binary_path, dst, 0o700)
+        meta["binary_existed"] = True
+        meta["binary_snapshot"] = dst
+    if unit_path and os.path.isfile(unit_path) and not os.path.islink(unit_path):
+        dst = os.path.join(snap_dir, SERVICE_NAME)
+        meta["unit_sha256"] = _atomic_copy_verified(unit_path, dst, 0o600)
+        meta["unit_existed"] = True
+        meta["unit_snapshot"] = dst
+    if release_trust_file and os.path.isfile(release_trust_file) and not os.path.islink(release_trust_file):
+        dst = os.path.join(snap_dir, "release-trust.json")
+        meta["release_trust_sha256"] = _atomic_copy_verified(release_trust_file, dst, 0o600)
+        meta["release_trust_existed"] = True
+        meta["release_trust_snapshot"] = dst
+
+    meta_path = os.path.join(snap_dir, "metadata.json")
+    data = (json.dumps(meta, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=".meta.tmp-", dir=snap_dir)
+    placed = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o600)
+            os.fsync(fh.fileno())
+        os.rename(temporary, meta_path)
+        placed = True
+    finally:
+        if not placed and os.path.exists(temporary):
+            os.unlink(temporary)
+    return meta
+
+
+def restore_agent_snapshot(snapshot, runner, before_active, log):
+    """Automatically restore previous binary/unit/trust snapshot and restart previous agent (AGT-03)."""
+    summary = {
+        "restored": False,
+        "snapshot_dir": snapshot.get("snapshot_dir", ""),
+        "binary_restored": False,
+        "unit_restored": False,
+        "release_trust_restored": False,
+        "service_restarted": False,
+        "errors": [],
+    }
+    try:
+        if snapshot.get("binary_existed") and snapshot.get("binary_snapshot"):
+            _atomic_copy_verified(snapshot["binary_snapshot"], snapshot["binary_path"], 0o755,
+                                  expected_sha=snapshot["binary_sha256"])
+            os.chmod(snapshot["binary_path"], 0o755)
+            summary["binary_restored"] = True
+    except Exception as exc:
+        summary["errors"].append("restore binary: %s" % exc)
+
+    try:
+        if snapshot.get("unit_existed") and snapshot.get("unit_snapshot"):
+            _atomic_copy_verified(snapshot["unit_snapshot"], snapshot["unit_path"], 0o644,
+                                  expected_sha=snapshot["unit_sha256"])
+            summary["unit_restored"] = True
+    except Exception as exc:
+        summary["errors"].append("restore unit: %s" % exc)
+
+    try:
+        if snapshot.get("release_trust_existed") and snapshot.get("release_trust_snapshot"):
+            _atomic_copy_verified(snapshot["release_trust_snapshot"], snapshot["release_trust_file"], 0o644,
+                                  expected_sha=snapshot["release_trust_sha256"])
+            summary["release_trust_restored"] = True
+    except Exception as exc:
+        summary["errors"].append("restore release-trust: %s" % exc)
+
+    if runner is not None:
+        if summary["unit_restored"]:
+            rc, out = runner.run(["systemctl", "daemon-reload"])
+            if rc != 0:
+                summary["errors"].append("systemctl daemon-reload failed (%d): %s" % (rc, out.strip()[:200]))
+        if before_active or summary["binary_restored"]:
+            rc, out = runner.run(["systemctl", "restart", SERVICE_NAME])
+            if rc == 0:
+                summary["service_restarted"] = True
+            else:
+                summary["errors"].append("systemctl restart failed (%d): %s" % (rc, out.strip()[:200]))
+
+    summary["restored"] = (
+        (not snapshot.get("binary_existed") or summary["binary_restored"])
+        and (not snapshot.get("unit_existed") or summary["unit_restored"])
+    )
+    if log is not None:
+        log("automatic upgrade rollback executed (restored=%s binary=%s unit=%s restarted=%s snapshot=%s)" %
+            (summary["restored"], summary["binary_restored"], summary["unit_restored"],
+             summary["service_restarted"], summary["snapshot_dir"]))
+    return summary
 
 
 def _read_existing_unit_flags(unit_path="/etc/systemd/system/" + SERVICE_NAME):
@@ -1611,6 +1883,13 @@ def run_install(args, log, runner=None, now_nanos=None):
     finally:
         shutil.rmtree(staged["staging"])
     _install_chain(opts, args, runner, report)
+    if getattr(args, "distribution_url", ""):
+        try:
+            report["steps"]["distribution_config"] = _persist_distribution_config(
+                opts["state_dir"], args.distribution_url, args.layout
+            )
+        except Refused:
+            pass
     print(json.dumps(report, sort_keys=True))
     return report
 
@@ -1657,8 +1936,143 @@ def load_release_trust(path):
     return trust
 
 
-def _default_upgrade_distribution_url(site, target_version):
-    return site.rstrip("/") + "/downloads/cluster-agent/cluster-agent/" + target_version + "/"
+def _validate_policy_against_trust(wire_policy, trust, target_version):
+    validate_policy(wire_policy)
+    if target_version and wire_policy["release_version"] != target_version:
+        raise Refused("distributed policy release_version %r does not match requested --version %r" %
+                      (wire_policy["release_version"], target_version))
+    if wire_policy["environment"] != trust["environment"] or \
+            wire_policy["threshold"] != trust["threshold"] or \
+            sorted(wire_policy["public_keys_spki_base64"]) != sorted(trust["public_keys_spki_base64"]):
+        raise Refused("distributed policy trust keys/threshold/environment do not match locally pinned release-trust.json")
+
+
+def _safe_node_mtls_artifact_path(raw_url, base_origin, version):
+    default_path = NODE_MTLS_ARTIFACT_PREFIX + version
+    if not raw_url:
+        return default_path
+    if not isinstance(raw_url, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_url):
+        raise Refused("node-mtls manifest artifact_url contains invalid characters")
+    parts = urlsplit(raw_url.strip())
+    if parts.scheme:
+        if parts.scheme != "https":
+            raise Refused("node-mtls manifest artifact_url must use https")
+        origin = "https://" + (parts.hostname or "").lower() + (":" + str(parts.port) if parts.port is not None else "")
+        if origin != base_origin:
+            raise Refused("node-mtls manifest artifact_url origin %r differs from authorized node API origin %r" %
+                          (origin, base_origin))
+    path = parts.path or ""
+    if not path.startswith(NODE_MTLS_ARTIFACT_PREFIX) or ".." in path.split("/") or "\\" in path:
+        raise Refused("node-mtls manifest artifact_url path %r is outside %s" % (path, NODE_MTLS_ARTIFACT_PREFIX))
+    return path + (("?" + parts.query) if parts.query else "")
+
+
+def download_and_verify_node_mtls(pinned_policy, trust, target_version, node_api_origin, ca_file,
+                                  enrolled, download_root, now_nanos, log, r2_ca_file=""):
+    """Acquire and strictly verify an Agent upgrade via site-user's node-mTLS endpoints (AGT-06)."""
+    _openssl_ed25519_available()
+    staging = fresh_staging_dir(download_root)
+    candidate_dir = os.path.join(staging, "candidate")
+    os.mkdir(candidate_dir, 0o700)
+    downloader = Downloader(
+        node_api_origin,
+        "node-mtls",
+        ca_file=ca_file or None,
+        r2_ca_file=r2_ca_file or None,
+        client_cert_file=enrolled["cert_path"],
+        client_key_file=enrolled["key_path"],
+    )
+    try:
+        manifest_target = NODE_MTLS_MANIFEST_PATH
+        if target_version:
+            manifest_target = NODE_MTLS_MANIFEST_PATH + "?version=" + target_version
+        manifest_file = os.path.join(staging, "upgrade-manifest.json")
+        downloader.fetch_path(manifest_target, manifest_file, MAX_ENVELOPE_BYTES + MAX_POLICY_BYTES)
+        manifest_doc = _strict_json(_read_regular_file(manifest_file, MAX_ENVELOPE_BYTES + MAX_POLICY_BYTES),
+                                    "node-mtls agent-upgrade manifest", MAX_ENVELOPE_BYTES + MAX_POLICY_BYTES)
+
+        # Support either a combined manifest {"policy": ..., "envelope": ..., "artifact_url": ...}
+        # or a direct policy.json response (fetching envelope separately).
+        if "policy" in manifest_doc and isinstance(manifest_doc["policy"], dict):
+            wire_policy = manifest_doc["policy"]
+            env_obj = (manifest_doc.get("envelope")
+                       or manifest_doc.get("candidate_envelope")
+                       or manifest_doc.get("dsse_envelope"))
+            artifact_url_hint = manifest_doc.get("artifact_url", "")
+        else:
+            wire_policy = manifest_doc
+            env_obj = None
+            artifact_url_hint = ""
+
+        if pinned_policy is not None:
+            if wire_policy != pinned_policy:
+                raise Refused("node-mtls distributed policy.json does not match the pinned operator policy")
+            effective_policy = pinned_policy
+        else:
+            if trust is None:
+                raise Refused("pinned release-trust.json or --policy is required for node-mtls upgrade")
+            _validate_policy_against_trust(wire_policy, trust, target_version)
+            effective_policy = wire_policy
+
+        release_ver = effective_policy["release_version"]
+        if target_version and release_ver != target_version:
+            raise Refused("node-mtls manifest release_version %r does not match requested --version %r" %
+                          (release_ver, target_version))
+
+        envelope_path = os.path.join(candidate_dir, ENVELOPE_NAME)
+        if env_obj is not None:
+            if isinstance(env_obj, str):
+                env_bytes = env_obj.encode("utf-8")
+            elif isinstance(env_obj, dict):
+                env_bytes = json.dumps(env_obj, separators=(",", ":")).encode("utf-8")
+            else:
+                raise Refused("node-mtls manifest carries malformed DSSE envelope")
+            if len(env_bytes) > MAX_ENVELOPE_BYTES:
+                raise Refused("node-mtls manifest DSSE envelope exceeds maximum size")
+            with open(envelope_path, "wb") as efh:
+                efh.write(env_bytes)
+            os.chmod(envelope_path, 0o600)
+        else:
+            downloader.fetch_path(
+                NODE_MTLS_ARTIFACT_PREFIX + release_ver + "?file=envelope",
+                envelope_path,
+                MAX_ENVELOPE_BYTES,
+            )
+
+        envelope_raw = _read_regular_file(envelope_path, MAX_ENVELOPE_BYTES)
+        payload_type, payload, signatures = _parse_envelope(envelope_raw)
+        trusted = validate_policy(effective_policy)
+        _verify_envelope(payload_type, payload, signatures, trusted, effective_policy["threshold"])
+        manifest = _strict_json(payload, "candidate manifest", MAX_METADATA, MANIFEST_KEYS)
+        _plain_shape(manifest)
+        _check_source_dirty_literal(payload)
+        _check_manifest(manifest, effective_policy, now_nanos)
+        _check_product_gate(manifest)
+
+        binary_entry = manifest["files"][0]
+        binary_path = os.path.join(candidate_dir, "bin", AGENT_BINARY_NAME)
+        os.mkdir(os.path.join(candidate_dir, "bin"), 0o700)
+        artifact_path = _safe_node_mtls_artifact_path(artifact_url_hint, downloader.base["origin"], release_ver)
+        downloader.fetch_path(
+            artifact_path,
+            binary_path,
+            effective_policy["max_total_bytes"],
+            expected_size=binary_entry["size"],
+            expected_sha=binary_entry["sha256"],
+        )
+        os.chmod(binary_path, 0o755)
+        result = verify_candidate_directory(candidate_dir, effective_policy, now_nanos)
+        log("verified node-mTLS candidate %s; signed by %s" % (result["module_digest"], ",".join(result["signers"])))
+        return {
+            "staging": staging,
+            "candidate_dir": candidate_dir,
+            "binary_path": binary_path,
+            "result": result,
+            "binary_sha256": binary_entry["sha256"],
+            "policy": effective_policy,
+        }
+    except BaseException:
+        raise
 
 
 def _resolve_upgrade_policy_and_url(args, enrolled):
@@ -1669,22 +2083,72 @@ def _resolve_upgrade_policy_and_url(args, enrolled):
             raise Refused("--version is not an acceptable 4.x version")
     policy_path = getattr(args, "policy", "") or ""
     dist_url = getattr(args, "distribution_url", "") or ""
-    layout = getattr(args, "layout", "") or "object"
+    explicit_layout = getattr(args, "layout", "") or ""
+    node_api_origin_arg = getattr(args, "node_api_origin", "") or ""
+
+    # Validate explicit --policy vs --version agreement BEFORE checking download URLs.
+    loaded_policy = None
     if policy_path:
-        policy = load_policy(policy_path)
-        if target_version and policy["release_version"] != target_version:
+        loaded_policy = load_policy(policy_path)
+        if target_version and loaded_policy["release_version"] != target_version:
             raise Refused("--version %r does not match pinned --policy release_version %r" %
-                          (target_version, policy["release_version"]))
-        if not dist_url:
-            dist_url = _default_upgrade_distribution_url(enrolled["site"], policy["release_version"])
-        return policy, dist_url, layout
+                          (target_version, loaded_policy["release_version"]))
+
+    # Determine whether node-mTLS upgrade acquisition is selected.
+    use_node_mtls = explicit_layout == "node-mtls" or (bool(node_api_origin_arg) and not dist_url)
+    if not dist_url and not use_node_mtls:
+        persisted_url = enrolled.get("persisted_distribution_url", "")
+        persisted_layout = enrolled.get("persisted_layout", "")
+        if persisted_url:
+            dist_url = persisted_url
+            if not explicit_layout or explicit_layout == "object":
+                explicit_layout = persisted_layout or "object"
+            if explicit_layout == "node-mtls":
+                use_node_mtls = True
+
+    if use_node_mtls:
+        mtls_origin = dist_url or node_api_origin_arg or enrolled.get("node_api_origin", "") or enrolled.get("site", "")
+        if not mtls_origin:
+            raise Refused("node-mtls upgrade requires --node-api-origin, --download-base-url, or a saved node API origin")
+        mtls_origin = check_origin(mtls_origin.rstrip("/"), "node-mtls upgrade origin").rstrip("/")
+        pinned_policy = loaded_policy
+        trust = None
+        if pinned_policy is None:
+            trust_path = getattr(args, "release_trust_file", DEFAULT_RELEASE_TRUST_PATH)
+            trust = load_release_trust(trust_path)
+        return {
+            "mode": "node-mtls",
+            "policy": pinned_policy,
+            "trust": trust,
+            "target_version": target_version,
+            "distribution_url": mtls_origin,
+            "layout": "node-mtls",
+        }
+
+    # Non-mTLS layouts MUST have an explicit --download-base-url / --distribution-url
+    # or a persisted distribution URL; NEVER guess an unverified fallback URL!
+    if not dist_url:
+        raise Refused(
+            "upgrade requires an explicit --download-base-url / --distribution-url, "
+            "a persisted runtime/distribution.json URL, or --layout node-mtls "
+            "(refusing to guess an unverified fallback download URL)"
+        )
+
+    layout = explicit_layout or "object"
+    if loaded_policy is not None:
+        return {
+            "mode": "standard",
+            "policy": loaded_policy,
+            "trust": None,
+            "target_version": target_version or loaded_policy["release_version"],
+            "distribution_url": dist_url,
+            "layout": layout,
+        }
 
     if not target_version:
         raise Refused("--policy or --version is required for upgrade")
     trust_path = getattr(args, "release_trust_file", DEFAULT_RELEASE_TRUST_PATH)
     trust = load_release_trust(trust_path)
-    if not dist_url:
-        dist_url = _default_upgrade_distribution_url(enrolled["site"], target_version)
     downloader = Downloader(dist_url, layout, getattr(args, "dist_ca_file", ""),
                             installer_ticket=getattr(args, "installer_ticket", ""),
                             r2_ca_file=getattr(args, "r2_ca_file", ""))
@@ -1693,25 +2157,36 @@ def _resolve_upgrade_policy_and_url(args, enrolled):
         downloader.fetch(POLICY_NAME, wire_path, MAX_POLICY_BYTES)
         wire_raw = _read_regular_file(wire_path, MAX_POLICY_BYTES)
     wire_policy = _strict_json(wire_raw, "upgrade policy.json", MAX_POLICY_BYTES, POLICY_KEYS)
-    validate_policy(wire_policy)
-    if wire_policy["release_version"] != target_version:
-        raise Refused("distributed policy release_version %r does not match requested --version %r" %
-                      (wire_policy["release_version"], target_version))
-    if wire_policy["environment"] != trust["environment"] or \
-            wire_policy["threshold"] != trust["threshold"] or \
-            sorted(wire_policy["public_keys_spki_base64"]) != sorted(trust["public_keys_spki_base64"]):
-        raise Refused("distributed policy trust keys/threshold/environment do not match locally pinned release-trust.json")
-    return wire_policy, dist_url, layout
+    _validate_policy_against_trust(wire_policy, trust, target_version)
+    return {
+        "mode": "standard",
+        "policy": wire_policy,
+        "trust": trust,
+        "target_version": target_version,
+        "distribution_url": dist_url,
+        "layout": layout,
+    }
 
 
 def run_upgrade(args, log, runner=None, now_nanos=None):
-    """Ticketless in-place Agent binary & systemd unit upgrade for an already-enrolled node."""
+    """Ticketless in-place Agent binary & systemd unit upgrade with snapshot + automatic rollback."""
     _require_root()
     now = now_nanos if now_nanos is not None else time.time_ns()
     if getattr(args, "rebind_node", ""):
         raise Refused("--rebind-node requires an enrollment ticket and cannot be used in ticketless upgrade")
     state_dir = check_target_path(args.state_dir, "state directory")
     binary_path = check_target_path(args.binary_path, "agent binary path", AGENT_BINARY_NAME)
+    unit_path = getattr(args, "unit_path", DEFAULT_UNIT_PATH) or DEFAULT_UNIT_PATH
+    rollback_root_arg = getattr(args, "rollback_root", "") or ""
+    if rollback_root_arg:
+        rollback_root = check_target_path(rollback_root_arg, "rollback root directory")
+    elif os.path.abspath(state_dir) == os.path.abspath(DEFAULT_STATE_DIR):
+        rollback_root = DEFAULT_ROLLBACK_ROOT
+    else:
+        rollback_root = check_target_path(
+            os.path.join(os.path.dirname(os.path.abspath(state_dir)), "agent-rollback"),
+            "rollback root directory",
+        )
     expected_site = check_origin(args.site, "website origin") if getattr(args, "site", "") else ""
     expected_name = check_display_name(args.name) if getattr(args, "name", "") else ""
     action_keys_file = check_ca_file(args.action_keys_file, "action keys file") if getattr(args, "action_keys_file", "") else ""
@@ -1722,8 +2197,10 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
 
     # Fail closed BEFORE any download or host write if node is not enrolled or mTLS cert is missing/expired.
     enrolled = verify_enrolled_node_identity(state_dir, now, expected_site=expected_site, expected_name=expected_name)
-    policy, dist_url, layout = _resolve_upgrade_policy_and_url(args, enrolled)
-    unit_defaults = _read_existing_unit_flags(getattr(args, "unit_path", "/etc/systemd/system/" + SERVICE_NAME))
+    resolved = _resolve_upgrade_policy_and_url(args, enrolled)
+    dist_url = resolved["distribution_url"]
+    layout = resolved["layout"]
+    unit_defaults = _read_existing_unit_flags(unit_path)
     observe_only = bool(getattr(args, "observe_only", False)) or enrolled["observe_only"] or unit_defaults["observe_only"]
     if not action_keys_file and not enrolled["node_wire"]:
         action_keys_file = unit_defaults["action_keys_file"]
@@ -1736,6 +2213,7 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
     opts = {
         "state_dir": state_dir,
         "binary_path": binary_path,
+        "unit_path": unit_path,
         "site": enrolled["site"],
         "name": enrolled["name"],
         "node_api_origin": "",
@@ -1762,14 +2240,52 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
             }
         },
     }
-    staged = download_and_verify(policy, dist_url, layout, getattr(args, "dist_ca_file", ""),
-                                 args.download_root, now, log,
-                                 installer_ticket=getattr(args, "installer_ticket", ""),
-                                 r2_ca_file=getattr(args, "r2_ca_file", ""))
+    if resolved["mode"] == "node-mtls":
+        mtls_ca = (getattr(args, "dist_ca_file", "")
+                   or getattr(args, "node_api_ca_file", "")
+                   or enrolled.get("node_api_ca_file", ""))
+        if mtls_ca:
+            mtls_ca = check_ca_file(mtls_ca, "node API CA file")
+        staged = download_and_verify_node_mtls(
+            resolved["policy"],
+            resolved["trust"],
+            resolved["target_version"],
+            dist_url,
+            mtls_ca,
+            enrolled,
+            args.download_root,
+            now,
+            log,
+            r2_ca_file=getattr(args, "r2_ca_file", ""),
+        )
+        policy = staged["policy"]
+    else:
+        policy = resolved["policy"]
+        staged = download_and_verify(policy, dist_url, layout, getattr(args, "dist_ca_file", ""),
+                                     args.download_root, now, log,
+                                     installer_ticket=getattr(args, "installer_ticket", ""),
+                                     r2_ca_file=getattr(args, "r2_ca_file", ""))
+
+    snapshot = None
+    before = {"active": False, "pid": 0}
+    mutated = False
     try:
         before = runner.service_identity(opts, allow_absent=True)
         if before["active"] and getattr(args, "no_start", False):
             raise Refused("--no-start cannot upgrade a running Agent; the service was left running")
+        # AGT-03: Snapshot previous binary, systemd unit, and release-trust BEFORE mutating host!
+        snapshot = snapshot_existing_agent(
+            opts["binary_path"], unit_path, opts["release_trust_file"], rollback_root,
+            ts=int(now // 1000000000),
+        )
+        report["steps"]["rollback_snapshot"] = {
+            "snapshot_dir": snapshot["snapshot_dir"],
+            "binary_existed": snapshot["binary_existed"],
+            "binary_sha256": snapshot["binary_sha256"],
+            "unit_existed": snapshot["unit_existed"],
+            "unit_sha256": snapshot["unit_sha256"],
+        }
+        mutated = True
         report["steps"]["release_trust"] = persist_release_trust(policy, opts["release_trust_file"])
         installed_digest = install_binary(staged["binary_path"], opts["binary_path"], staged["binary_sha256"])
         report["steps"]["install_binary"] = {"path": opts["binary_path"], "sha256": installed_digest,
@@ -1777,8 +2293,28 @@ def run_upgrade(args, log, runner=None, now_nanos=None):
                                              "module_digest": staged["result"]["module_digest"]}
         report["installed"] = True
     finally:
-        shutil.rmtree(staged["staging"])
-    _upgrade_chain(opts, args, runner, report, before, enrolled, now)
+        shutil.rmtree(staged["staging"], ignore_errors=True)
+
+    try:
+        _upgrade_chain(opts, args, runner, report, before, enrolled, now)
+    except BaseException as exc:
+        if mutated and snapshot is not None:
+            rollback_res = restore_agent_snapshot(snapshot, runner, before.get("active", False), log)
+            report["steps"]["automatic_rollback"] = rollback_res
+            if isinstance(exc, Refused):
+                raise Refused("%s (automatic rollback restored=%s snapshot=%s)" %
+                              (exc, rollback_res["restored"], rollback_res["snapshot_dir"])) from exc
+            raise Refused("post-upgrade failure: %s (automatic rollback restored=%s snapshot=%s)" %
+                          (exc, rollback_res["restored"], rollback_res["snapshot_dir"])) from exc
+        raise
+
+    if getattr(args, "distribution_url", ""):
+        try:
+            report["steps"]["distribution_config"] = _persist_distribution_config(
+                opts["state_dir"], dist_url, layout
+            )
+        except Refused:
+            pass
     print(json.dumps(report, sort_keys=True))
     return report
 
@@ -1809,9 +2345,8 @@ def _upgrade_chain(opts, args, runner, report, before, enrolled, now_nanos):
     report["steps"]["start"] = {"service": SERVICE_NAME, "systemctl_is_active": active.strip(),
                                 "activation": activation, "started": False}
     if code != 0 or active.strip() != "active":
-        report["notes"].append("the service did not reach active state; check journalctl -u %s; "
-                               "no healthy state is claimed" % SERVICE_NAME)
-        return
+        raise Refused("post-upgrade Agent service did not reach active state (state=%r; exit=%d)" %
+                      (active.strip(), code))
     running = runner.service_identity(opts)
     if not running["active"] or running["sha256"] != expected:
         raise Refused("the running Agent is not the verified binary; no upgrade success is claimed")
@@ -2273,8 +2808,8 @@ def build_parser():
 
     install = commands.add_parser("install", help="download, verify, install the Agent and complete enrollment (or upgrade in place when already enrolled)")
     install.add_argument("--policy", required=True, help="operator trust policy JSON (pinned key + expected digest/version/serial/environment)")
-    install.add_argument("--distribution-url", required=True, help="authorized https distribution base URL (release key base)")
-    install.add_argument("--layout", required=True, choices=("object", "github", "site-r2"), help="distribution layout: R2/S3 object keys, GitHub release assets, or site-user ticketed R2 offload")
+    install.add_argument("--distribution-url", "--download-base-url", dest="distribution_url", required=True, help="authorized https distribution base URL (release key base)")
+    install.add_argument("--layout", required=True, choices=("object", "github", "site-r2", "node-mtls"), help="distribution layout: R2/S3 object keys, GitHub release assets, site-user ticketed R2 offload, or node-mTLS upgrade endpoint")
     install.add_argument("--dist-ca-file", default="", help="explicit CA PEM for the distribution origin (default: system roots)")
     install.add_argument("--installer-ticket", default="", help="installer ticket for --layout site-r2 (or set ADSOS_INSTALLER_TICKET)")
     install.add_argument("--r2-ca-file", default="", help="explicit CA PEM for redirected R2 target (optional; defaults to --dist-ca-file or system roots)")
@@ -2293,6 +2828,7 @@ def build_parser():
     install.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="fresh 4.0 agent state directory")
     install.add_argument("--binary-path", default=DEFAULT_BINARY_PATH, help="where the verified agent binary is installed")
     install.add_argument("--download-root", default=DEFAULT_DOWNLOAD_ROOT, help="0700 staging root for downloads")
+    install.add_argument("--rollback-root", default="", help="0700 directory for pre-upgrade binary/unit rollback snapshots (default: /var/lib/adsos4/agent-rollback)")
     install.add_argument("--release-trust-file", default=DEFAULT_RELEASE_TRUST_PATH,
                          help="where the verified release public keys are pinned for later Agent candidate checks")
     install.add_argument("--no-start", action="store_true", help="install and enable the unit but do not start it")
@@ -2300,9 +2836,11 @@ def build_parser():
     upgrade = commands.add_parser("upgrade", help="ticketless in-place Agent binary upgrade for an already-enrolled node")
     upgrade.add_argument("--version", default="", help="target cluster-agent release version (e.g. 4.0.1)")
     upgrade.add_argument("--policy", default="", help="operator trust policy JSON (optional when --version and pinned release-trust.json are used)")
-    upgrade.add_argument("--distribution-url", default="", help="authorized https distribution base URL (optional when --version and saved site are used)")
-    upgrade.add_argument("--layout", default="object", choices=("object", "github", "site-r2"), help="distribution layout: R2/S3 object keys, GitHub release assets, or site-user ticketed R2 offload")
+    upgrade.add_argument("--distribution-url", "--download-base-url", dest="distribution_url", default="", help="authorized https distribution base URL (required unless persisted in runtime/distribution.json or using --layout node-mtls)")
+    upgrade.add_argument("--layout", default="", choices=("", "object", "github", "site-r2", "node-mtls"), help="distribution layout: object, github, site-r2, or node-mtls")
     upgrade.add_argument("--dist-ca-file", default="", help="explicit CA PEM for the distribution origin (default: system roots)")
+    upgrade.add_argument("--node-api-origin", default="", help="node mTLS API https origin for --layout node-mtls")
+    upgrade.add_argument("--node-api-ca-file", default="", help="node mTLS API server CA PEM for --layout node-mtls")
     upgrade.add_argument("--installer-ticket", default="", help="installer ticket for --layout site-r2 (or set ADSOS_INSTALLER_TICKET)")
     upgrade.add_argument("--r2-ca-file", default="", help="explicit CA PEM for redirected R2 target (optional; defaults to --dist-ca-file or system roots)")
     upgrade.add_argument("--site", default="", help="optional website HTTPS origin check against registration.json")
@@ -2313,7 +2851,9 @@ def build_parser():
     upgrade.add_argument("--panel-ca-file", default="", help="cluster-panel CA PEM (with --panel-origin)")
     upgrade.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="existing 4.0 agent state directory")
     upgrade.add_argument("--binary-path", default=DEFAULT_BINARY_PATH, help="where the verified agent binary is installed")
+    upgrade.add_argument("--unit-path", default=DEFAULT_UNIT_PATH, help="systemd unit file path")
     upgrade.add_argument("--download-root", default=DEFAULT_DOWNLOAD_ROOT, help="0700 staging root for downloads")
+    upgrade.add_argument("--rollback-root", default="", help="0700 directory for pre-upgrade binary/unit rollback snapshots (default: /var/lib/adsos4/agent-rollback)")
     upgrade.add_argument("--release-trust-file", default=DEFAULT_RELEASE_TRUST_PATH,
                          help="where the verified release public keys are pinned for later Agent candidate checks")
     upgrade.add_argument("--no-start", action="store_true", help="install and enable the unit but do not start/restart it")

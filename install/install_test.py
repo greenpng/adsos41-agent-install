@@ -1402,6 +1402,12 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
             shutil.rmtree(staged["staging"])
             trust_path = os.path.join(work, "etc", "release-trust.json")
             inst.persist_release_trust(policy, trust_path)
+            # AGT-06: persist explicit distribution URL so upgrade reuses it without guessing a fallback URL.
+            inst._persist_distribution_config(
+                state_dir,
+                "https://site.example/downloads/cluster-agent/cluster-agent/4.0.1/",
+                "object",
+            )
 
             base = "/downloads/cluster-agent/cluster-agent/4.0.1/"
             body_policy = json.dumps(policy).encode()
@@ -1512,7 +1518,7 @@ class TicketlessInPlaceUpgradeTest(unittest.TestCase):
                     parsed.unit_path = unit_path
                     staged_copy = copy.deepcopy(staged)
                     runner = FakeRunner(
-                        script=[(0, "{}"), (0, ""), (0, "active"), (0, json.dumps(bad_status))],
+                        script=[(0, "{}"), (0, ""), (0, "active"), (0, json.dumps(bad_status)), (0, ""), (0, "")],
                         identities=[
                             {"active": True, "pid": 1, "sha256": "sha256:" + "0" * 64},
                             {"active": True, "pid": 2, "sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest()},
@@ -2405,6 +2411,376 @@ class AccountPoolInstallTest(unittest.TestCase):
             self.assertEqual(info["cluster_id"], "")
             self.assertEqual(info["pool_mode"], "account_pool")
             self.assertEqual(info["account_id"], account_id)
+
+
+@unittest.skipUnless(openssl_available(), "system OpenSSL is required")
+class Wave28AgentUpgradeRollbackAndMTLSTest(unittest.TestCase):
+    def _seed_enrolled_mtls_node(self, work, state_dir, node_id="nd_" + "A" * 26):
+        """Create real server CA + server cert (127.0.0.1) and node client CA + enrolled node cert."""
+        os.makedirs(os.path.join(state_dir, "runtime"), mode=0o700, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        os.chmod(os.path.join(state_dir, "runtime"), 0o700)
+
+        # 1. Server CA + localhost/127.0.0.1 server cert
+        srv_ca_key = os.path.join(work, "srv-ca.key")
+        srv_ca_crt = os.path.join(work, "srv-ca.crt")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", srv_ca_key],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "req", "-x509", "-new", "-key", srv_ca_key, "-subj", "/CN=test-node-api-ca",
+                        "-days", "30", "-out", srv_ca_crt],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        srv_key = os.path.join(work, "srv.key")
+        srv_csr = os.path.join(work, "srv.csr")
+        srv_crt = os.path.join(work, "srv.crt")
+        srv_ext = os.path.join(work, "srv.ext")
+        with open(srv_ext, "w", encoding="utf-8") as fh:
+            fh.write("subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", srv_key],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "req", "-new", "-key", srv_key, "-subj", "/CN=localhost", "-out", srv_csr],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "x509", "-req", "-in", srv_csr, "-CA", srv_ca_crt, "-CAkey", srv_ca_key,
+                        "-CAcreateserial", "-days", "30", "-extfile", srv_ext, "-out", srv_crt],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 2. Client CA + enrolled node client cert/key
+        cli_ca_key = os.path.join(work, "cli-ca.key")
+        cli_ca_crt = os.path.join(work, "cli-ca.crt")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", cli_ca_key],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "req", "-x509", "-new", "-key", cli_ca_key, "-subj", "/CN=test-node-client-ca",
+                        "-days", "30", "-out", cli_ca_crt],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        key_path = os.path.join(state_dir, "identity.key")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(key_path, 0o600)
+        shutil.copyfile(key_path, os.path.join(state_dir, "runtime", "identity.key"))
+        os.chmod(os.path.join(state_dir, "runtime", "identity.key"), 0o600)
+        spki_der = subprocess.run(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                                  check=True, stdout=subprocess.PIPE).stdout
+        fingerprint = "sha256:" + hashlib.sha256(spki_der).hexdigest()
+
+        cli_csr = os.path.join(work, "cli.csr")
+        cli_ext = os.path.join(work, "cli.ext")
+        with open(cli_ext, "w", encoding="utf-8") as fh:
+            fh.write("extendedKeyUsage=clientAuth\n")
+        cert_path = os.path.join(state_dir, "runtime", "node.crt")
+        subprocess.run(["openssl", "req", "-new", "-key", key_path, "-subj", "/CN=" + node_id, "-out", cli_csr],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["openssl", "x509", "-req", "-in", cli_csr, "-CA", cli_ca_crt, "-CAkey", cli_ca_key,
+                        "-CAcreateserial", "-days", "30", "-extfile", cli_ext, "-out", cert_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(cert_path, 0o600)
+
+        reg_path = os.path.join(state_dir, "registration.json")
+        with open(reg_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "version": 1,
+                "site": "https://website.example",
+                "ticket_sha256": "0" * 64,
+                "display_name": "node-01",
+                "fingerprint": fingerprint,
+                "state": "registered",
+                "created_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-01T00:01:00Z",
+                "registration_snapshot": {
+                    "node_id": node_id,
+                    "cluster_id": "cl_" + "B" * 26,
+                    "removed": False,
+                },
+            }, fh)
+        os.chmod(reg_path, 0o600)
+        return {
+            "fingerprint": fingerprint,
+            "srv_ca_crt": srv_ca_crt,
+            "srv_crt": srv_crt,
+            "srv_key": srv_key,
+            "cli_ca_crt": cli_ca_crt,
+        }
+
+    def _make_signed_release(self, work, version="4.0.1", binary_bytes=BINARY):
+        key_pem, spki, keyid = openssl_keypair(work)
+        files = [{
+            "path": "bin/adsos4-agent",
+            "size": len(binary_bytes),
+            "mode": 0o755,
+            "sha256": "sha256:" + hashlib.sha256(binary_bytes).hexdigest(),
+        }]
+        payload, digest = canonical_manifest_text(version=version, files=files)
+        policy = operator_policy(
+            release_version=version,
+            expected_digest=digest,
+            public_keys_spki_base64=[spki],
+        )
+        env_raw = envelope_text(payload, key_pem, keyid)
+        return policy, env_raw, digest
+
+    def test_agt03_upgrade_snapshots_and_auto_rolls_back_on_verification_failure(self):
+        old_binary = b"#!/old-verified-adsos4-agent-4.0.0\n" + b"OLD" * 128
+        old_unit = "[Unit]\nDescription=Old Agent 4.0.0\n[Service]\nExecStart=/usr/local/bin/adsos4-agent run\n"
+        new_binary = BINARY
+
+        for case_name, script_seq, expect_regex in (
+            (
+                "post_upgrade_status_version_mismatch",
+                [
+                    (0, "{}"),           # install-service
+                    (0, ""),             # systemctl restart
+                    (0, "active"),       # systemctl is-active
+                    (0, json.dumps({     # status returns wrong version -> triggers rollback!
+                        "registration_state": "registered",
+                        "fingerprint": "PLACEHOLDER",
+                        "registration_snapshot": {"node_id": "nd_" + "A" * 26},
+                        "agent_version": "4.0.99",
+                        "mtls_cert_present": True,
+                        "cert_expires_at": "2030-01-01T00:00:00Z",
+                    })),
+                    (0, ""),             # rollback systemctl daemon-reload
+                    (0, ""),             # rollback systemctl restart
+                ],
+                "agent_version",
+            ),
+            (
+                "post_upgrade_service_not_active",
+                [
+                    (0, "{}"),           # install-service
+                    (0, ""),             # systemctl restart
+                    (3, "failed"),       # systemctl is-active -> failed -> triggers rollback!
+                    (0, ""),             # rollback systemctl daemon-reload
+                    (0, ""),             # rollback systemctl restart
+                ],
+                "active",
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory(prefix="adsos4-agt03-") as work:
+                state_dir = os.path.join(work, "state")
+                mtls = self._seed_enrolled_mtls_node(work, state_dir)
+                fp = mtls["fingerprint"]
+                policy, env_raw, digest = self._make_signed_release(work, version="4.0.1", binary_bytes=new_binary)
+                policy_path = os.path.join(work, "policy.json")
+                with open(policy_path, "w", encoding="utf-8") as fh:
+                    json.dump(policy, fh)
+                trust_path = os.path.join(work, "etc", "release-trust.json")
+                inst.persist_release_trust(policy, trust_path)
+
+                bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+                os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+                with open(bin_path, "wb") as fh:
+                    fh.write(old_binary)
+                os.chmod(bin_path, 0o755)
+
+                unit_path = os.path.join(work, "etc", "systemd", "system", inst.SERVICE_NAME)
+                os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+                with open(unit_path, "w", encoding="utf-8") as fh:
+                    fh.write(old_unit)
+
+                rollback_root = os.path.join(work, "var", "lib", "adsos4", "agent-rollback")
+
+                staging = os.path.join(work, "staged")
+                os.makedirs(os.path.join(staging, "candidate", "bin"), exist_ok=True)
+                staged_bin = os.path.join(staging, "candidate", "bin", "adsos4-agent")
+                with open(staged_bin, "wb") as fh:
+                    fh.write(new_binary)
+                os.chmod(staged_bin, 0o755)
+                staged = {
+                    "staging": staging,
+                    "binary_path": staged_bin,
+                    "binary_sha256": "sha256:" + hashlib.sha256(new_binary).hexdigest(),
+                    "result": {"version": "4.0.1", "module_digest": digest},
+                }
+
+                real_script = []
+                for rc, out_s in script_seq:
+                    real_script.append((rc, out_s.replace("PLACEHOLDER", fp)))
+
+                parsed = inst.build_parser().parse_args([
+                    "upgrade",
+                    "--version", "4.0.1",
+                    "--policy", policy_path,
+                    "--download-base-url", "https://dist.example/release/4.0.1/",
+                    "--state-dir", state_dir,
+                    "--binary-path", bin_path,
+                    "--download-root", os.path.join(work, "dl"),
+                    "--release-trust-file", trust_path,
+                    "--rollback-root", rollback_root,
+                ])
+                parsed.unit_path = unit_path
+
+                runner = FakeRunner(
+                    script=real_script,
+                    identities=[
+                        {"active": True, "pid": 100, "sha256": "sha256:" + hashlib.sha256(old_binary).hexdigest()},
+                        {"active": True, "pid": 200, "sha256": "sha256:" + hashlib.sha256(new_binary).hexdigest()},
+                    ],
+                )
+                # Simulate install-service overwriting the unit file before restart.
+                orig_run = runner.run
+
+                def fake_run(argv):
+                    if len(argv) >= 2 and argv[1] == "install-service":
+                        with open(unit_path, "w", encoding="utf-8") as ufh:
+                            ufh.write("[Unit]\nDescription=Broken 4.0.1 Unit\n")
+                    return orig_run(argv)
+
+                runner.run = fake_run
+
+                now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+                with patch.object(inst, "_require_root"), patch.object(inst, "download_and_verify", return_value=staged):
+                    with self.assertRaisesRegex(inst.Refused, expect_regex):
+                        inst.run_upgrade(parsed, lambda _m: None, runner=runner, now_nanos=now_valid)
+
+                # Snapshot directory MUST exist with metadata + old binary + old unit.
+                snaps = os.listdir(rollback_root)
+                self.assertEqual(len(snaps), 1)
+                snap_dir = os.path.join(rollback_root, snaps[0])
+                with open(os.path.join(snap_dir, "metadata.json"), "r", encoding="utf-8") as mfh:
+                    snap_meta = json.load(mfh)
+                self.assertEqual(snap_meta["binary_sha256"], "sha256:" + hashlib.sha256(old_binary).hexdigest())
+
+                # Previous binary AND previous systemd unit MUST have been automatically restored!
+                with open(bin_path, "rb") as bfh:
+                    self.assertEqual(bfh.read(), old_binary)
+                with open(unit_path, "r", encoding="utf-8") as ufh:
+                    self.assertEqual(ufh.read(), old_unit)
+
+                # Rollback MUST have executed daemon-reload and restarted the previous agent!
+                self.assertIn(["systemctl", "daemon-reload"], runner.executed)
+                restart_calls = [cmd for cmd in runner.executed if cmd == ["systemctl", "restart", inst.SERVICE_NAME]]
+                self.assertGreaterEqual(len(restart_calls), 2)
+
+    def test_agt06_upgrade_fails_closed_without_explicit_or_persisted_url(self):
+        with tempfile.TemporaryDirectory(prefix="adsos4-agt06-fail-") as work:
+            state_dir = os.path.join(work, "state")
+            self._seed_enrolled_mtls_node(work, state_dir)
+            policy, _, _ = self._make_signed_release(work, version="4.0.1")
+            trust_path = os.path.join(work, "etc", "release-trust.json")
+            inst.persist_release_trust(policy, trust_path)
+
+            parsed = inst.build_parser().parse_args([
+                "upgrade",
+                "--version", "4.0.1",
+                "--state-dir", state_dir,
+                "--binary-path", os.path.join(work, "usr", "local", "bin", "adsos4-agent"),
+                "--download-root", os.path.join(work, "dl"),
+                "--release-trust-file", trust_path,
+            ])
+            now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+            with patch.object(inst, "_require_root"):
+                with self.assertRaisesRegex(inst.Refused, "download-base-url|distribution"):
+                    inst.run_upgrade(parsed, lambda _m: None, now_nanos=now_valid)
+
+    def test_agt06_upgrade_node_mtls_manifest_and_artifact_download(self):
+        import http.server
+        import ssl as ssl_mod
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="adsos4-agt06-mtls-") as work:
+            state_dir = os.path.join(work, "state")
+            mtls = self._seed_enrolled_mtls_node(work, state_dir)
+            fp = mtls["fingerprint"]
+            policy, env_raw, digest = self._make_signed_release(work, version="4.0.1", binary_bytes=BINARY)
+            trust_path = os.path.join(work, "etc", "release-trust.json")
+            inst.persist_release_trust(policy, trust_path)
+
+            seen_paths = []
+            seen_peer_subjects = []
+            manifest_body = json.dumps({
+                "version": "4.0.1",
+                "policy": policy,
+                "envelope": json.loads(env_raw),
+                "artifact_url": "/api/v1/node/agent-upgrade/artifact/4.0.1",
+            }).encode("utf-8")
+
+            class UpgradeHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    peer = self.connection.getpeercert()
+                    seen_paths.append(self.path)
+                    seen_peer_subjects.append(peer)
+                    if self.path.startswith("/api/v1/node/agent-upgrade/manifest"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(manifest_body)))
+                        self.end_headers()
+                        self.wfile.write(manifest_body)
+                        return
+                    if self.path == "/api/v1/node/agent-upgrade/artifact/4.0.1":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(BINARY)))
+                        self.end_headers()
+                        self.wfile.write(BINARY)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            httpd = http.server.HTTPServer(("127.0.0.1", 0), UpgradeHandler)
+            port = httpd.server_address[1]
+            ctx = ssl_mod.SSLContext(ssl_mod.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl_mod.TLSVersion.TLSv1_3
+            ctx.load_cert_chain(certfile=mtls["srv_crt"], keyfile=mtls["srv_key"])
+            ctx.load_verify_locations(cafile=mtls["cli_ca_crt"])
+            ctx.verify_mode = ssl_mod.CERT_REQUIRED
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                bin_path = os.path.join(work, "usr", "local", "bin", "adsos4-agent")
+                unit_path = os.path.join(work, "etc", "systemd", "system", inst.SERVICE_NAME)
+                os.makedirs(os.path.dirname(unit_path), exist_ok=True)
+                with open(unit_path, "w", encoding="utf-8") as fh:
+                    fh.write("[Service]\nExecStart=%s run --state-dir %s\n" % (bin_path, state_dir))
+                rollback_root = os.path.join(work, "var", "lib", "adsos4", "agent-rollback")
+
+                parsed = inst.build_parser().parse_args([
+                    "upgrade",
+                    "--version", "4.0.1",
+                    "--layout", "node-mtls",
+                    "--node-api-origin", "https://127.0.0.1:%d" % port,
+                    "--node-api-ca-file", mtls["srv_ca_crt"],
+                    "--state-dir", state_dir,
+                    "--binary-path", bin_path,
+                    "--download-root", os.path.join(work, "dl"),
+                    "--release-trust-file", trust_path,
+                    "--rollback-root", rollback_root,
+                ])
+                parsed.unit_path = unit_path
+
+                status_json = json.dumps({
+                    "registration_state": "registered",
+                    "fingerprint": fp,
+                    "registration_snapshot": {"node_id": "nd_" + "A" * 26},
+                    "agent_version": "4.0.1",
+                    "mtls_cert_present": True,
+                    "cert_expires_at": "2030-01-01T00:00:00Z",
+                    "nodewire_tls_hot_reload_supported": True,
+                    "action_keys_loaded": True,
+                })
+                runner = FakeRunner(
+                    script=[(0, "{}"), (0, ""), (0, "active"), (0, status_json)],
+                    identities=[
+                        {"active": False, "pid": 0},
+                        {"active": True, "pid": 55, "sha256": "sha256:" + hashlib.sha256(BINARY).hexdigest()},
+                    ],
+                )
+                now_valid = int(datetime.now(timezone.utc).timestamp()) * 10 ** 9
+                with patch.object(inst, "_require_root"):
+                    buf = StringIO()
+                    with redirect_stdout(buf):
+                        report = inst.run_upgrade(parsed, lambda _m: None, runner=runner, now_nanos=now_valid)
+                self.assertTrue(report["upgraded"])
+                self.assertTrue(report["ready"])
+                self.assertEqual(report["agent_version"], "4.0.1")
+                self.assertTrue(any(p.startswith("/api/v1/node/agent-upgrade/manifest") for p in seen_paths))
+                self.assertIn("/api/v1/node/agent-upgrade/artifact/4.0.1", seen_paths)
+                self.assertTrue(all(peer and peer.get("subject") for peer in seen_peer_subjects))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
