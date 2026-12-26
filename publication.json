@@ -55,7 +55,7 @@
     {
       "path": "tools/check_public.py",
       "type": "distribution",
-      "sha256": "9a6ba9e301f86b20e645c8e9160c40b8eb1959d7b4dc3c31fb661122c83cc19a"
+      "sha256": "edcf70eb1f9486809d89bd99fef20be58b50b86116ebcd1cc99270a6151e36af"
     }
   ]
 }
