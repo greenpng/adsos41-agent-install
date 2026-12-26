@@ -18,6 +18,100 @@ from pathlib import Path
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Zero-Antifraud-Internal-Leakage Gate (Wave 3 Lane N):
+# Tier 1 tokens represent internal antifraud scoring, verdicts, detection rules,
+# thresholds, admin/ops endpoints, or service secrets and are STRICTLY FORBIDDEN
+# in EVERY file of the public repository (zero exemptions).
+FORBIDDEN_AF_INTERNAL_TOKENS: tuple[str, ...] = (
+    "__GR_VTID__",
+    "probe_completeness",
+    "risk_bps",
+    "confidence_bps",
+    "bot_verdict",
+    "real_curves",
+    "rpa_score",
+    "silicon_mismatch",
+    "webdriver_own",
+    "high_ctr_snapshot",
+    "cpa_anomalous_conversion_latency",
+    "af_internal_reason",
+    "probe_secret",
+    "x-internal-service-token",
+    "gr-service",
+    "gr-probe-core",
+    "gr-probe-plane",
+    "gr-probe-store",
+    "sealed_evidence_replayed",
+)
+
+# Tier 2 tokens are opaque client/wire transport pass-through names used ONLY by
+# the audited runtime wire bridge and wire-contract test harnesses. They are
+# STRICTLY FORBIDDEN in all docs, tutorials, examples, manifests, checklists,
+# CMS plugins, and non-bridge SDKs.
+FORBIDDEN_AF_TRANSPORT_TOKENS: tuple[str, ...] = (
+    "__GR_BOOT__",
+    "__GR_SEAL_GRANT__",
+    "__GR_SESSION_ID__",
+    "GRSeal",
+    "sealed_evidence",
+    "X-Adsos-Sealed-Evidence",
+    "probe_session_id",
+)
+
+AF_TRANSPORT_BRIDGE_FILES: frozenset[str] = frozenset({
+    "v4/websdk/assets/adsos.js",
+    "v4/websdk/assets/adsos-vast.js",
+    "v4/websdk/assets/adsosBidAdapter.js",
+    "v4/websdk/assets/adsos-prebid-adapter.js",
+    "v4/sdks/cocos-creator/src/AdsosClient.ts",
+    "tools/sdk_wire_contract_proxy.mjs",
+    "tools/real_multi_sdk_live_runner.mjs",
+    "tools/websdk_browser_e2e.mjs",
+})
+
+BINARY_SCAN_SKIP_SUFFIXES: frozenset[str] = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+    ".zip", ".tar", ".gz", ".mp4", ".webm", ".wasm", ".jar", ".aar",
+})
+
+_AF_TIER1_RE = re.compile("|".join(re.escape(t) for t in FORBIDDEN_AF_INTERNAL_TOKENS), re.IGNORECASE)
+_AF_TIER2_RE = re.compile("|".join(re.escape(t) for t in FORBIDDEN_AF_TRANSPORT_TOKENS), re.IGNORECASE)
+
+
+def scan_antifraud_leakage(root: Path, kind: str) -> tuple[list[str], int]:
+    """Scan all text/source/doc/example files in the public repo for internal antifraud leakage."""
+    findings: list[str] = []
+    scanned = 0
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if ".git" in p.relative_to(root).parts or "__pycache__" in p.relative_to(root).parts:
+            continue
+        if rel in {"tools/check_public.py", "publication.json"}:
+            continue
+        if p.suffix.lower() in BINARY_SCAN_SKIP_SUFFIXES:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        scanned += 1
+
+        t1_hits = sorted({m.group(0) for m in _AF_TIER1_RE.finditer(text)})
+        if t1_hits:
+            findings.append(
+                f"antifraud internal leakage (tier-1 forbidden everywhere) in {rel}: {', '.join(t1_hits)}"
+            )
+
+        if kind == "ad-sdk" and rel not in AF_TRANSPORT_BRIDGE_FILES:
+            t2_hits = sorted({m.group(0) for m in _AF_TIER2_RE.finditer(text)})
+            if t2_hits:
+                findings.append(
+                    f"antifraud transport token leakage (forbidden in docs/examples/plugins/SDKs) in {rel}: {', '.join(t2_hits)}"
+                )
+    return findings, scanned
+
 PRIVATE_SIBLING_BY_KIND = {
     "ad-sdk": "ad-display",
     "agent-install": "cluster-agent",
@@ -322,6 +416,9 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
             if "uses:" in line and not re.search(r"uses: [\w./-]+@[0-9a-f]{40}(?:\s|$)", line):
                 errors.append("action is not pinned to full commit")
 
+    af_errors, af_scanned = scan_antifraud_leakage(root, kind)
+    errors.extend(af_errors)
+
     meta = {
         "kind": kind,
         "root": str(root),
@@ -329,15 +426,46 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
         "source_files": sum(1 for f in publication.get("files", []) if f.get("type") == "source"),
         "private_repo": str(private_repo) if private_repo else None,
         "private_verified": private_verified,
+        "af_leakage_scanned": af_scanned,
+        "af_leakage_findings": len(af_errors),
     }
     return errors, meta
 
 
+def _run_self_test() -> int:
+    """Fail-closed self-test proving Tier-1 and Tier-2 antifraud leakage tokens are caught."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="adsos4-check-public-selftest-") as td:
+        tmp = Path(td)
+        (tmp / "v4" / "sdks" / "examples").mkdir(parents=True)
+        (tmp / "v4" / "websdk" / "assets").mkdir(parents=True)
+        (tmp / "README.md").write_text("# Clean Guide\nSafe L1/L2/L3 tokens.\n", encoding="utf-8")
+        (tmp / "v4" / "sdks" / "examples" / "clean.json").write_text('{"schema":"adsos.ad-style/v1"}\n', encoding="utf-8")
+        clean_err, clean_n = scan_antifraud_leakage(tmp, "ad-sdk")
+        assert clean_n == 2 and not clean_err, f"clean self-test failed: {clean_err}"
+
+        # Tier-1 leak even inside an audited bridge file MUST fail closed
+        (tmp / "v4" / "websdk" / "assets" / "adsos.js").write_text("const score = payload.risk_bps;\n", encoding="utf-8")
+        # Tier-2 leak inside docs/examples MUST fail closed
+        (tmp / "v4" / "sdks" / "examples" / "bad.html").write_text("<script>window.__GR_BOOT__={};</script>\n", encoding="utf-8")
+        bad_err, _ = scan_antifraud_leakage(tmp, "ad-sdk")
+        assert len(bad_err) == 2, f"expected 2 leakage findings, got {len(bad_err)}: {bad_err}"
+        assert any("risk_bps" in e for e in bad_err), f"missing tier-1 risk_bps finding: {bad_err}"
+        assert any("__GR_BOOT__" in e for e in bad_err), f"missing tier-2 __GR_BOOT__ finding: {bad_err}"
+    print("SELF-TEST PASS: check_public.py zero-antifraud-leakage gate (tier-1 + tier-2 fail-closed)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify AdsOS 4.1 public projection manifest, Git blobs, private source commits, and Runner guards.")
+    parser = argparse.ArgumentParser(description="Verify AdsOS 4.1 public projection manifest, Git blobs, private source commits, zero-antifraud-leakage, and Runner guards.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="Path to public repository root")
     parser.add_argument("--private-repo", type=Path, default=None, help="Optional explicit path to private sibling source repository")
+    parser.add_argument("--self-test", action="store_true", help="Run fail-closed self-test for the zero-antifraud-leakage gate")
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return _run_self_test()
 
     root = args.root.resolve()
     errors, meta = check(root, args.private_repo)
@@ -350,8 +478,8 @@ def main(argv: list[str] | None = None) -> int:
             else "private_repo=standalone"
         )
         print(
-            f"PASS: 4.1 public projection and hosted Runner guards "
-            f"(kind={meta.get('kind')} files={meta.get('total_files')} {priv_note}); install/display NOT TESTED"
+            f"PASS: 4.1 public projection, zero-antifraud-leakage ({meta.get('af_leakage_scanned')} files / 0 findings), "
+            f"and hosted Runner guards (kind={meta.get('kind')} files={meta.get('total_files')} {priv_note}); install/display NOT TESTED"
         )
     return 1 if errors else 0
 
