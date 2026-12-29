@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""AdsOS 4.0 cluster-agent trusted installer (module cluster-agent, 4.0).
+"""AdsOS 4.1 cluster-agent trusted installer (module cluster-agent, 4.1).
 
-Single-file, Python 3 standard-library-only installer for the normal 4.0
+Single-file, Python 3 standard-library-only installer for the AdsOS 4.1
 Agent product chain:
 
     download signed candidate -> VERIFY EVERYTHING BEFORE ANY EXECUTION ->
@@ -15,19 +15,17 @@ It never runs a shell, never disables TLS or signature checks, never trusts
 keys or policy values that arrived over the download wire, and never takes a
 private signing key.
 
-Provenance of the verification logic (port, not a new weaker format):
+Verification rules (strict fail-closed candidate verification):
   - DSSE envelope rules (PAE, Ed25519-only, keyid = sha256 of canonical
     SubjectPublicKeyInfo DER, duplicate-keyid/trailing-data/strict-base64
-    rejection): port of services/alliance-base/src/dsse/dsse.go at
-    feat/v4-cluster-agent HEAD d9ae634f181e37842136a1eac08ff69f75061b0f.
+    rejection) matching the canonical AdsOS 4.1 DSSE candidate format.
   - Candidate manifest/policy/directory verification (format
     adsos4.candidate.v1, payload type application/vnd.adsos4.candidate.v1+json,
     canonical module digest "adsos4-candidate-v1\\0" + strict JSON of the
-    manifest, file set/mode/size/hash/link checks, extra-file walk):
-    port of services/alliance-base/src/candidate/candidate_linux.go at the
-    same commit. The digest recomputation reproduces Go json.Marshal of the
-    Manifest struct byte for byte (struct field order, RFC3339Nano UTC
-    timestamps, no whitespace).
+    manifest, file set/mode/size/hash/link checks, extra-file walk).
+    The digest recomputation reproduces Go json.Marshal of the Manifest
+    struct byte for byte (struct field order, RFC3339Nano UTC timestamps,
+    no whitespace).
   - Ed25519 verification: the system OpenSSL CLI (pkeyutl, one-shot -rawin).
     A built-in RFC 8032 section 7.1 TEST 1 vector self-test runs before any
     download; if the local OpenSSL cannot verify Ed25519 the installer
@@ -45,9 +43,12 @@ renderer/operator configuration. The policy.json object distributed next to
 the candidate is downloaded only to be COMPARED against this pinned policy;
 it is never a source of trust. See api/install-entry.md in this repository.
 
-This installer installs the Agent only. It does not preinstall K3s, the
-base service or any database, and it never claims an installed or healthy
-state that did not actually happen.
+This installer installs the Agent only. Subsequent foundation provisioning
+(host.prepare -> net.apply -> firewall.apply -> k3s.install) and AdsOS 4.1
+foundation services (data-storage, data-cache, alliance-architecture,
+cluster-panel) are orchestrated via signed control-plane actions after
+enrollment, and this installer never claims an installed or healthy state
+that did not actually happen.
 """
 
 import argparse
@@ -196,9 +197,9 @@ def ed25519_verify(public32, message, signature):
 
 
 # ---------------------------------------------------------------------------
-# Strict JSON and DSSE envelope (port of alliance-base dsse.go + candidate
-# DecodeJSON: duplicate keys at every depth, unknown fields, depth, trailing
-# data and non-canonical base64 are refused).
+# Strict JSON and DSSE envelope verification (canonical AdsOS 4.1 DSSE +
+# candidate DecodeJSON rules: duplicate keys at every depth, unknown fields,
+# depth, trailing data and non-canonical base64 are refused).
 # ---------------------------------------------------------------------------
 
 def _strict_json(raw, what, max_bytes, allowed_top_keys=None):
