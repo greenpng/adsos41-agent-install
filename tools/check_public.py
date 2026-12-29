@@ -268,6 +268,7 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
             "LICENSE",
             "NOTICE.md",
             "tools/websdk_browser_e2e.mjs",
+            "tools/safari_real_webdriver_e2e.mjs",
             "tools/test_miniprogram_cocos_offerwall.mjs",
             "tools/test_cms_plugins.mjs",
             "tools/sdk_wire_contract_proxy.mjs",
