@@ -702,8 +702,20 @@ def _validate_header_value(name, raw, max_bytes=MAX_REDIRECT_HEADER_BYTES):
     return value
 
 
-def resolve_installer_ticket(explicit_ticket=""):
-    raw = explicit_ticket if explicit_ticket else os.environ.get(ENV_INSTALLER_TICKET, "")
+def resolve_installer_ticket(explicit_ticket="", ticket_file=""):
+    raw = explicit_ticket
+    if not raw and ticket_file:
+        checked = check_private_ticket(ticket_file)
+        with open(checked, "rb") as handle:
+            data = handle.read(1025)
+        if len(data) > 1024:
+            raise Refused("installer ticket file exceeds 1024 bytes")
+        try:
+            raw = data.decode("ascii").strip()
+        except UnicodeDecodeError:
+            raise Refused("installer ticket file contains non-ASCII bytes")
+    if not raw:
+        raw = os.environ.get(ENV_INSTALLER_TICKET, "")
     return _validate_header_value("installer ticket", raw, max_bytes=1024)
 
 
@@ -801,7 +813,8 @@ def _validate_distribution_base_url(base_url):
 class Downloader:
     def __init__(self, base_url, layout, ca_file=None, timeout=60, attempts=3, sleeper=time.sleep,
                  connection_factory=None, installer_ticket="", r2_ca_file=None,
-                 allow_private_redirects=None, client_cert_file="", client_key_file=""):
+                 allow_private_redirects=None, client_cert_file="", client_key_file="",
+                 ticket_file=""):
         if layout not in ("object", "github", "site-r2", "node-mtls"):
             raise Refused("unsupported distribution layout: %r" % layout)
         self.layout = layout
@@ -818,9 +831,9 @@ class Downloader:
                                  client_key_file=self.client_key_file)
         self.installer_ticket = ""
         if layout == "site-r2":
-            ticket = resolve_installer_ticket(installer_ticket)
+            ticket = resolve_installer_ticket(installer_ticket, ticket_file=ticket_file)
             if not ticket:
-                raise Refused("--installer-ticket (or %s) is required for --layout site-r2" % ENV_INSTALLER_TICKET)
+                raise Refused("--installer-ticket, --ticket-file, or %s is required for --layout site-r2" % ENV_INSTALLER_TICKET)
             self.installer_ticket = ticket
         self.r2_ca_file = r2_ca_file or ""
         if self.r2_ca_file:
@@ -1714,15 +1727,81 @@ def _read_existing_unit_flags(unit_path="/etc/systemd/system/" + SERVICE_NAME):
     return out
 
 
+def _verified_cache_dir(download_root):
+    cache_dir = os.path.join(download_root, "verified-cache")
+    if os.path.islink(cache_dir):
+        raise Refused("verified artifact cache directory must not be a symlink")
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    info = os.lstat(cache_dir)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise Refused("verified artifact cache directory must be owned by current user")
+    os.chmod(cache_dir, 0o700)
+    return cache_dir
+
+
+def _read_verified_cache_file(path, max_bytes):
+    if not os.path.lexists(path):
+        return None
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if os.path.islink(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or \
+            info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o077) or \
+            info.st_size <= 0 or info.st_size > max_bytes:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None
+    with open(path, "rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if not data or len(data) > max_bytes:
+        return None
+    return data
+
+
+def _write_verified_cache_file(cache_dir, name, src_path):
+    target = os.path.join(cache_dir, name)
+    fd, tmp = tempfile.mkstemp(prefix=".cache.tmp-", dir=cache_dir)
+    placed = False
+    try:
+        with open(src_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            while True:
+                chunk = src.read(64 << 10)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fchmod(dst.fileno(), 0o600)
+            os.fsync(dst.fileno())
+        os.rename(tmp, target)
+        placed = True
+    finally:
+        if not placed and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def download_and_verify(policy, distribution_url, layout, ca_file, download_root, now_nanos, log,
-                        installer_ticket="", r2_ca_file=""):
-    """Download the fixed candidate layout and fully verify it. Returns the staged paths and result."""
+                        installer_ticket="", r2_ca_file="", ticket_file=""):
+    """Download the fixed candidate layout and fully verify it. Returns the staged paths and result.
+
+    Already-downloaded artifacts in <download_root>/verified-cache are reused ONLY
+    after re-verifying full Ed25519 DSSE signatures (envelope) or exact SHA-256 +
+    size against the signed manifest (binary), preventing unnecessary extra R2
+    reads on retries (BD-35 / DT-09) without ever trusting unverified bytes.
+    """
     _openssl_ed25519_available()
     staging = fresh_staging_dir(download_root)
+    cache_dir = _verified_cache_dir(download_root)
     candidate_dir = os.path.join(staging, "candidate")
     os.mkdir(candidate_dir, 0o700)
     downloader = Downloader(distribution_url, layout, ca_file,
-                            installer_ticket=installer_ticket, r2_ca_file=r2_ca_file)
+                            installer_ticket=installer_ticket, r2_ca_file=r2_ca_file,
+                            ticket_file=ticket_file)
     try:
         wire_policy_path = os.path.join(staging, "wire-policy.json")
         downloader.fetch(POLICY_NAME, wire_policy_path, MAX_POLICY_BYTES)
@@ -1732,22 +1811,89 @@ def download_and_verify(policy, distribution_url, layout, ca_file, download_root
             # The distributed policy is only ever compared against the pinned
             # operator policy; any difference is a refusal, never a trust source.
             raise Refused("the distributed policy.json does not match the pinned operator policy")
-        envelope_path = os.path.join(candidate_dir, ENVELOPE_NAME)
-        downloader.fetch("candidate/" + ENVELOPE_NAME, envelope_path, MAX_ENVELOPE_BYTES)
-        envelope_raw = _read_regular_file(envelope_path, MAX_ENVELOPE_BYTES)
-        payload_type, payload, signatures = _parse_envelope(envelope_raw)
+
         trusted = validate_policy(policy)
-        signers = _verify_envelope(payload_type, payload, signatures, trusted, policy["threshold"])
-        manifest = _strict_json(payload, "candidate manifest", MAX_METADATA, MANIFEST_KEYS)
-        _plain_shape(manifest)
-        _check_source_dirty_literal(payload)
-        total, digest = _check_manifest(manifest, policy, now_nanos)
-        _check_product_gate(manifest)
+        policy_key_hash = hashlib.sha256(
+            json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        env_cache_name = "envelope-%s.dsse.json" % policy_key_hash
+        env_cache_path = os.path.join(cache_dir, env_cache_name)
+        envelope_path = os.path.join(candidate_dir, ENVELOPE_NAME)
+
+        manifest = None
+        cached_env_raw = _read_verified_cache_file(env_cache_path, MAX_ENVELOPE_BYTES)
+        if cached_env_raw is not None:
+            try:
+                payload_type, payload, signatures = _parse_envelope(cached_env_raw)
+                _verify_envelope(payload_type, payload, signatures, trusted, policy["threshold"])
+                cand_manifest = _strict_json(payload, "candidate manifest", MAX_METADATA, MANIFEST_KEYS)
+                _plain_shape(cand_manifest)
+                _check_source_dirty_literal(payload)
+                _check_manifest(cand_manifest, policy, now_nanos)
+                _check_product_gate(cand_manifest)
+                with open(envelope_path, "wb") as dst:
+                    dst.write(cached_env_raw)
+                os.chmod(envelope_path, 0o600)
+                manifest = cand_manifest
+                log("reused locally verified candidate envelope from cache (0 R2 reads)")
+            except Refused:
+                try:
+                    os.unlink(env_cache_path)
+                except OSError:
+                    pass
+                manifest = None
+
+        if manifest is None:
+            downloader.fetch("candidate/" + ENVELOPE_NAME, envelope_path, MAX_ENVELOPE_BYTES)
+            envelope_raw = _read_regular_file(envelope_path, MAX_ENVELOPE_BYTES)
+            payload_type, payload, signatures = _parse_envelope(envelope_raw)
+            _verify_envelope(payload_type, payload, signatures, trusted, policy["threshold"])
+            manifest = _strict_json(payload, "candidate manifest", MAX_METADATA, MANIFEST_KEYS)
+            _plain_shape(manifest)
+            _check_source_dirty_literal(payload)
+            _check_manifest(manifest, policy, now_nanos)
+            _check_product_gate(manifest)
+            _write_verified_cache_file(cache_dir, env_cache_name, envelope_path)
+
         binary_entry = manifest["files"][0]
         binary_path = os.path.join(candidate_dir, "bin", AGENT_BINARY_NAME)
         os.mkdir(os.path.join(candidate_dir, "bin"), 0o700)
-        downloader.fetch("candidate/" + binary_entry["path"], binary_path, policy["max_total_bytes"],
-                         expected_size=binary_entry["size"], expected_sha=binary_entry["sha256"])
+
+        bin_sha_hex = binary_entry["sha256"].removeprefix("sha256:")
+        bin_cache_name = "bin-%s" % bin_sha_hex
+        bin_cache_path = os.path.join(cache_dir, bin_cache_name)
+        reused_binary = False
+        if os.path.lexists(bin_cache_path):
+            try:
+                cinfo = os.lstat(bin_cache_path)
+                if (not os.path.islink(bin_cache_path) and stat.S_ISREG(cinfo.st_mode) and
+                        cinfo.st_nlink == 1 and cinfo.st_uid == os.geteuid() and
+                        not (stat.S_IMODE(cinfo.st_mode) & 0o077) and
+                        cinfo.st_size == binary_entry["size"] and
+                        _file_sha256(bin_cache_path) == binary_entry["sha256"]):
+                    with open(bin_cache_path, "rb") as src, open(binary_path, "wb") as dst:
+                        while True:
+                            chunk = src.read(64 << 10)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                    os.chmod(binary_path, 0o600)
+                    reused_binary = True
+                    log("reused locally verified agent binary from cache (0 R2 reads)")
+                else:
+                    os.unlink(bin_cache_path)
+            except OSError:
+                try:
+                    os.unlink(bin_cache_path)
+                except OSError:
+                    pass
+                reused_binary = False
+
+        if not reused_binary:
+            downloader.fetch("candidate/" + binary_entry["path"], binary_path, policy["max_total_bytes"],
+                             expected_size=binary_entry["size"], expected_sha=binary_entry["sha256"])
+            _write_verified_cache_file(cache_dir, bin_cache_name, binary_path)
+
         # All bytes now match the signed manifest; only now may the executable
         # bit exist anywhere in the staging tree (it is still never executed).
         os.chmod(binary_path, 0o755)
@@ -1869,7 +2015,8 @@ def run_install(args, log, runner=None, now_nanos=None):
     staged = download_and_verify(policy, args.distribution_url, args.layout, args.dist_ca_file,
                                  args.download_root, now, log,
                                  installer_ticket=getattr(args, "installer_ticket", ""),
-                                 r2_ca_file=getattr(args, "r2_ca_file", ""))
+                                 r2_ca_file=getattr(args, "r2_ca_file", ""),
+                                 ticket_file=opts["ticket_file"])
     try:
         # Do not replace a binary or persist candidate trust over an unrelated
         # live Agent. An absent service is allowed only before installation.
@@ -2790,7 +2937,8 @@ def run_verify(args, log, now_nanos=None):
     staged = download_and_verify(policy, args.distribution_url, args.layout, args.ca_file,
                                  args.download_dir, now, log,
                                  installer_ticket=getattr(args, "installer_ticket", ""),
-                                 r2_ca_file=getattr(args, "r2_ca_file", ""))
+                                 r2_ca_file=getattr(args, "r2_ca_file", ""),
+                                 ticket_file=getattr(args, "ticket_file", ""))
     shutil.rmtree(staged["staging"])
     verified = staged["result"]
     verified["installation_performed"] = False
@@ -2864,6 +3012,7 @@ def build_parser():
     verify.add_argument("--layout", required=True, choices=("object", "github", "site-r2"))
     verify.add_argument("--ca-file", default="", help="explicit CA PEM for the distribution origin")
     verify.add_argument("--installer-ticket", default="", help="installer ticket for --layout site-r2 (or set ADSOS_INSTALLER_TICKET)")
+    verify.add_argument("--ticket-file", default="", help="private 0600 enrollment ticket file for --layout site-r2 (clean cold-start without hidden env vars)")
     verify.add_argument("--r2-ca-file", default="", help="explicit CA PEM for redirected R2 target (optional; defaults to --ca-file or system roots)")
     verify.add_argument("--download-dir", required=True, help="0700 staging root; a fresh subdirectory is created per run")
 

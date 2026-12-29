@@ -2264,6 +2264,168 @@ class SiteR2OffloadTest(unittest.TestCase):
                 r2_server.server_close()
                 r2_thread.join(timeout=5)
 
+    def test_site_r2_clean_cold_start_reads_ticket_file_and_reuses_verified_cache(self):
+        import http.server
+        import ssl
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="adsos4-dt09-cold-") as work:
+            site_ca, site_srv_pem, site_srv_key = self._make_ca_and_server_cert(work, "site-cold")
+            r2_ca, r2_srv_pem, r2_srv_key = self._make_ca_and_server_cert(work, "r2-cold")
+
+            key, spki, keyid = openssl_keypair(work)
+            payload, digest = canonical_manifest_text()
+            policy_obj = operator_policy(expected_digest=digest, public_keys_spki_base64=[spki])
+            body_policy = json.dumps(policy_obj).encode()
+            body_envelope = envelope_text(payload, key, keyid).encode()
+            policy = inst._strict_json(body_policy, "policy", inst.MAX_POLICY_BYTES, inst.POLICY_KEYS)
+
+            ticket_path = os.path.join(work, "adsos4-ticket.txt")
+            with open(ticket_path, "w", encoding="utf-8") as fh:
+                fh.write("tkt-dt09-from-file\n")
+            os.chmod(ticket_path, 0o644)
+
+            # World-readable ticket file must be refused when resolving installer ticket.
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(inst.ENV_INSTALLER_TICKET, None)
+                with self.assertRaisesRegex(inst.Refused, "ticket-file|mode|0600"):
+                    inst.resolve_installer_ticket("", ticket_path)
+
+            os.chmod(ticket_path, 0o600)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(inst.ENV_INSTALLER_TICKET, None)
+                self.assertEqual(inst.resolve_installer_ticket("", ticket_path), "tkt-dt09-from-file")
+
+            r2_hits = []
+            r2_bodies = {
+                "/r2/cold/envelope": body_envelope,
+                "/r2/cold/binary": BINARY,
+            }
+
+            class ColdR2Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0]
+                    r2_hits.append(path)
+                    body = r2_bodies.get(path)
+                    if body is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            r2_server = http.server.HTTPServer(("127.0.0.1", 0), ColdR2Handler)
+            r2_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            r2_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            r2_ctx.load_cert_chain(r2_srv_pem, r2_srv_key)
+            r2_server.socket = r2_ctx.wrap_socket(r2_server.socket, server_side=True)
+            r2_thread = threading.Thread(target=r2_server.serve_forever, daemon=True)
+            r2_thread.start()
+            r2_base = "https://127.0.0.1:%d" % r2_server.server_address[1]
+
+            class ColdSiteHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.headers.get("X-Adsos-Installer-Ticket") != "tkt-dt09-from-file":
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/policy":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body_policy)))
+                        self.end_headers()
+                        self.wfile.write(body_policy)
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/envelope":
+                        self.send_response(307)
+                        self.send_header("Location", r2_base + "/r2/cold/envelope")
+                        self.send_header("X-Adsos-Download-Authorization", "AdsOS4-Scoped-Download cold-env")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if self.path == "/api/v1/installer/ticket-artifact/binary":
+                        self.send_response(307)
+                        self.send_header("Location", r2_base + "/r2/cold/binary")
+                        self.send_header("X-Adsos-Download-Authorization", "AdsOS4-Scoped-Download cold-bin")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
+            site_server = http.server.HTTPServer(("127.0.0.1", 0), ColdSiteHandler)
+            site_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            site_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            site_ctx.load_cert_chain(site_srv_pem, site_srv_key)
+            site_server.socket = site_ctx.wrap_socket(site_server.socket, server_side=True)
+            site_thread = threading.Thread(target=site_server.serve_forever, daemon=True)
+            site_thread.start()
+            site_url = "https://127.0.0.1:%d" % site_server.server_address[1]
+
+            dl_root = os.path.join(work, "dl-root")
+            try:
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop(inst.ENV_INSTALLER_TICKET, None)
+                    # 1. Clean cold start with ONLY --ticket-file (zero env var, zero --installer-ticket).
+                    staged1 = inst.download_and_verify(
+                        policy, site_url, "site-r2", site_ca,
+                        dl_root, NOW, lambda _m: None,
+                        r2_ca_file=r2_ca, ticket_file=ticket_path,
+                    )
+                    try:
+                        self.assertTrue(staged1["result"]["integrity_verified"])
+                    finally:
+                        shutil.rmtree(staged1["staging"])
+                    self.assertEqual(r2_hits, ["/r2/cold/envelope", "/r2/cold/binary"])
+
+                    # 2. Re-running against same download_root reuses locally verified envelope + binary -> 0 extra R2 reads!
+                    staged2 = inst.download_and_verify(
+                        policy, site_url, "site-r2", site_ca,
+                        dl_root, NOW, lambda _m: None,
+                        r2_ca_file=r2_ca, ticket_file=ticket_path,
+                    )
+                    try:
+                        self.assertTrue(staged2["result"]["integrity_verified"])
+                        with open(staged2["binary_path"], "rb") as fh:
+                            self.assertEqual(fh.read(), BINARY)
+                    finally:
+                        shutil.rmtree(staged2["staging"])
+                    self.assertEqual(len(r2_hits), 2, "verified local cache must avoid duplicate R2 reads")
+
+                    # 3. Tampering cached binary must be rejected and re-fetched from R2 (envelope still reused!).
+                    bin_hex = hashlib.sha256(BINARY).hexdigest()
+                    cached_bin = os.path.join(dl_root, "verified-cache", "bin-" + bin_hex)
+                    with open(cached_bin, "r+b") as fh:
+                        b0 = fh.read(1)
+                        fh.seek(0)
+                        fh.write(bytes([b0[0] ^ 0xFF]))
+                    staged3 = inst.download_and_verify(
+                        policy, site_url, "site-r2", site_ca,
+                        dl_root, NOW, lambda _m: None,
+                        r2_ca_file=r2_ca, ticket_file=ticket_path,
+                    )
+                    try:
+                        self.assertTrue(staged3["result"]["integrity_verified"])
+                        with open(staged3["binary_path"], "rb") as fh:
+                            self.assertEqual(fh.read(), BINARY)
+                    finally:
+                        shutil.rmtree(staged3["staging"])
+                    self.assertEqual(r2_hits, ["/r2/cold/envelope", "/r2/cold/binary", "/r2/cold/binary"])
+            finally:
+                site_server.shutdown()
+                site_server.server_close()
+                site_thread.join(timeout=5)
+                r2_server.shutdown()
+                r2_server.server_close()
+                r2_thread.join(timeout=5)
+
 
 @unittest.skipUnless(openssl_available(), "system OpenSSL is required")
 class AccountPoolInstallTest(unittest.TestCase):
