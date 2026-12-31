@@ -273,6 +273,7 @@ def check(root: Path, private_repo_override: Path | None = None) -> tuple[list[s
             "tools/test_cms_plugins.mjs",
             "tools/sdk_wire_contract_proxy.mjs",
             "tools/real_multi_sdk_live_runner.mjs",
+            "tools/live_ad_effects_and_t18_runner.mjs",
         }
     )
 
